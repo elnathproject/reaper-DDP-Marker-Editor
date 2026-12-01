@@ -20,7 +20,7 @@
       
 very very very lightweight XML parser
 
-reads: <?xml, <!DOCTYPE, <![CDATA[, &lt;&gt;&amp;&quot;&apos;&#xABC;&#123; ignores unknown <?tag blocks?>
+reads: <?xml, <!DOCTYPE, <![CDATA[, &lt;&gt;&amp;&quot;&apos;&#xABC;&#123; top level <? blocks, ignores unknown <?tag blocks?> inside elements
 always uses 8-bit characters, uses UTF-8 encoding for &#xyz
 relatively strict. for overflow safety, enforces a token length limit of 512MB
 
@@ -32,13 +32,17 @@ relatively strict. for overflow safety, enforces a token length limit of 512MB
 #include "assocarray.h"
 #include "wdlstring.h"
 #include "wdlutf8.h"
+#include "wdlcstring.h"
 
 class wdl_xml_element {
-    static int attr_cmp(char **a, char **b) { return strcmp(*a,*b); }
     static void attr_free(char *a) { free(a); }
   public:
-    wdl_xml_element(const char *_name, int _line, int _col) : 
-      attributes(attr_cmp,NULL,attr_free,attr_free), name(strdup(_name)), line(_line), col(_col) { }
+    wdl_xml_element(const char *_name, int _line, int _col, bool _sort_attr=true) : 
+      elements(32),
+      attributes(WDL_assocarray_cmpstr<char>,NULL,attr_free,attr_free), name(strdup(_name)), line(_line), col(_col),
+      m_sort_attributes(_sort_attr), m_has_discrete_close(false) {
+        attributes.SetGranul(32);
+      }
     ~wdl_xml_element() { free(name); elements.Empty(true); }
 
     WDL_PtrList<wdl_xml_element> elements;
@@ -47,20 +51,41 @@ class wdl_xml_element {
 
     char *name;
     int line, col;
+    bool m_sort_attributes;
+    bool m_has_discrete_close;
 
     const char *get_attribute(const char *v, const char *def=NULL) const
     {
+      if (!m_sort_attributes)
+      {
+        const int n = attributes.GetSize();
+        for (int x = 0; x < n; x ++) 
+        {
+          char *key = NULL;
+          const char *val = attributes.Enumerate(x,&key);
+          if (key && !strcmp(key,v)) return val;
+        }
+      }
       return attributes.Get((char*)v,(char*)def);
+    }
+
+    wdl_xml_element *get_element_by_name(const char *searchname, int cnt=0)
+    {
+      for (int x = 0; x < elements.GetSize(); x ++)
+        if (elements.Get(x)->name && !strcmp(searchname,elements.Get(x)->name) && !cnt--)
+          return elements.Get(x);
+      return NULL;
     }
 };
 
 class wdl_xml_parser {
   public:
-    wdl_xml_parser(const char *rdptr, int rdptr_len) : 
+    wdl_xml_parser(const char *rdptr, int rdptr_len, bool sort_attributes=true) : 
       element_xml(NULL), element_root(NULL), 
       m_rdptr((const unsigned char *)rdptr), m_err(NULL),
       m_rdptr_len(rdptr_len), m_line(1), m_col(0), m_lastchar(0), 
-      m_last_line(1),m_last_col(0)
+      m_last_line(1),m_last_col(0),
+      m_sort_attributes(sort_attributes)
     { 
     }
     virtual ~wdl_xml_parser() 
@@ -68,6 +93,7 @@ class wdl_xml_parser {
       delete element_xml; 
       delete element_root; 
       element_doctype_tokens.Empty(true,free); 
+      element_root_meta.Empty(true);
     }
 
     const char *parse() // call only once, returns NULL on success, error message on failure
@@ -77,27 +103,37 @@ class wdl_xml_parser {
       if (!m_tok.ResizeOK(256)) return "token buffer malloc fail";
 
       const char *p = parse_element_body(NULL);
-      if (m_err) return m_err;
-      if (p) return p;
-      if (get_tok()) return "document: extra characters following root element";
-
-      return NULL;
+      if (!m_err)
+      {
+        if (!p) return NULL;
+        snprintf(m_errbuf,sizeof(m_errbuf),"%s at %d:%d",p,m_line,m_col);
+        return m_errbuf;
+      }
+      if (!*m_err) m_err="unexpected end of file";
+      if (!p) return m_err;
+      snprintf(m_errbuf,sizeof(m_errbuf),"%s: %s at %d:%d",p,m_err,m_line,m_col);
+      return m_errbuf;
     }
 
     // output
     WDL_PtrList<char> element_doctype_tokens; // tokens after <!DOCTYPE
     wdl_xml_element *element_xml, *element_root;
 
+    WDL_PtrList<wdl_xml_element> element_root_meta; // any topen level <? elements?> other than <?xml which goes into element_xml
+
     // get location  after parse() returns error
     int getLine() const { return m_last_line; }
     int getCol() const { return m_last_col; }
+
 
   private:
 
     WDL_HeapBuf m_tok;
     const unsigned char *m_rdptr;
-    const char *m_err;
+    const char *m_err; // NULL if no error, "" if EOF
+    char m_errbuf[128];
     int m_rdptr_len, m_line, m_col, m_lastchar, m_last_line,m_last_col;
+    bool m_sort_attributes;
 
     virtual int moredata(const char **dataOut) { return 0; }
 
@@ -235,7 +271,7 @@ class wdl_xml_parser {
           m_err="unexpected whitespace";
         return NULL; 
         default: 
-          m_err="unexpected end of file";
+          m_err=""; // EOF
         return NULL; 
       }
       tok_buf[wrpos]=0;
@@ -264,7 +300,7 @@ class wdl_xml_parser {
         else if (tmp[0] == '#')
         {
           if (tmp[1] >= '0' && tmp[1] <= '9') byteval = atoi(tmp+1);
-          if (tmp[1] == 'x') byteval = strtol(tmp+1,NULL,16);
+          if (tmp[1] == 'x') byteval = strtol(tmp+2,NULL,16);
         }
       }
       if (!byteval) return false;
@@ -273,21 +309,16 @@ class wdl_xml_parser {
       return true;
     }
 
-    bool skip_until(const char *tok, const char *a, const char *b)
+    bool skip_until(const char *s) // raw search, no tokenization
     {
-      bool state=false;
-      if (!tok) tok = get_tok();
-      while (tok)
+      int state = 0, c = m_lastchar;
+      while (c>0 && s[state])
       {
-        if (state && !strcmp(b,tok)) return true;
-        state = !strcmp(a,tok);
-        if (state && !b) return true;
-
-        if (skip_whitespace()) state=false;
-        tok = get_tok(true);
+        state = (state && c == (unsigned char)s[state]) ? (state+1) : (c == (unsigned char)s[0]);
+        c = nextchar();
       }
-
-      return false;
+      m_lastchar = c;
+      return !s[state];
     }
 
     const char *parse_element_attributes(wdl_xml_element *elem)
@@ -302,10 +333,15 @@ class wdl_xml_parser {
 
         if (char_type(*tok)) return tok;
 
-        char *attr_name = strdup(tok);
+        attr_name = strdup(tok);
         if (!attr_name) { m_err="malloc fail"; break; }
 
-        if (elem->attributes.Get(attr_name)) { m_err="attribute specified more than once"; break; }
+        if (m_sort_attributes && 
+            elem->attributes.Get(attr_name)) 
+        { 
+          m_err="attribute specified more than once"; 
+          break; 
+        }
 
         tok = get_tok();
         if (!tok) break;
@@ -324,7 +360,11 @@ class wdl_xml_parser {
         memcpy(value,tok+1,tok_len-2);
         value[tok_len-2]=0;
 
-        elem->attributes.Insert(attr_name,value);
+        if (m_sort_attributes)
+          elem->attributes.Insert(attr_name,value);
+        else
+          elem->attributes.AddUnsorted(attr_name,value);
+
         attr_name = NULL;
       }
       free(attr_name);
@@ -364,7 +404,11 @@ class wdl_xml_parser {
 
         const char *tok = get_tok(elem != NULL);
         const int start_line = m_last_line, start_col = m_last_col;
-        if (!tok) return elem ? "unterminated block" : NULL;
+        if (!tok)
+        {
+          if (m_err && *m_err == 0 && !elem) m_err = NULL; // clear m_error if EOF and top level
+          return elem ? "unterminated block" : NULL;
+        }
         if (*tok != '<') return "expected < tag";
     
         tok = get_tok(true);
@@ -380,11 +424,11 @@ class wdl_xml_parser {
             tok = get_tok(true);
             if (!tok) return "expected token following <!-";
             if (*tok != '-') return "unknown token following <!-";
-            if (!skip_until(NULL,"-","-")) 
+            if (!skip_until("--"))
             {
               m_last_line=start_line;
               m_last_col=start_col;
-              return m_err = "unterminated comment";
+              return "unterminated comment";
             }
             tok = get_tok(true);
             if (!tok || tok[0] != '>') return "-- not allowed in comment";
@@ -414,7 +458,7 @@ class wdl_xml_parser {
                 m_lastchar = -1;
                 m_last_line=start_line;
                 m_last_col=start_col;
-                return m_err = "unterminated <![CDATA[";
+                return "unterminated <![CDATA[";
               }
             }
             elem->value.SetLen(elem->value.GetLength()-2); // remove ]]
@@ -436,7 +480,7 @@ class wdl_xml_parser {
               {
                 m_last_line=start_line;
                 m_last_col=start_col;
-                return m_err = "unterminated <!DOCTYPE";
+                return "unterminated <!DOCTYPE";
               }
             } while (tok[0] != '>');
           }
@@ -449,20 +493,31 @@ class wdl_xml_parser {
 
           if (!strcmp(tok,"xml"))
           {
-            if (elem || cnt || element_xml) return "<?xml must begin document";
+            if (elem || cnt || element_xml || element_root_meta.GetSize()) return "<?xml must begin document";
 
-            element_xml = new wdl_xml_element("xml",start_line,start_col);
+            element_xml = new wdl_xml_element("xml",start_line,start_col,m_sort_attributes);
             tok = parse_element_attributes(element_xml);
             if (!tok || tok[0] != '?' || !(tok=get_tok(true)) || tok[0] != '>')
               return "<?xml not terminated";
           }
           else
           {
-            if (!skip_until(tok, "?",">")) 
+            if (!elem)
+            {
+              wdl_xml_element *ne = new wdl_xml_element(tok,start_line,start_col,m_sort_attributes);
+              tok = parse_element_attributes(ne);
+              if (!tok || tok[0] != '?' || !(tok=get_tok(true)) || tok[0] != '>')
+              {
+                delete ne;
+                return "<? element not terminated";
+              }
+              element_root_meta.Add(ne);
+            }
+            else if (!skip_until("?>")) // ignore <? inside elements
             {
               m_last_line=start_line;
               m_last_col=start_col;
-              return m_err = "unterminated <? block";
+              return "unterminated <? block";
             }
           }
         }
@@ -479,14 +534,18 @@ class wdl_xml_parser {
           tok = get_tok();
           if (!tok || tok[0] != '>') return "expected > following </tag";
           // done!
+          elem->m_has_discrete_close = true;
           return NULL;
         }
         else
         {
+          if (!elem && element_root)
+            return "multiple top level elements";
+
           if (*tok == '-' || *tok == '.' || (*tok >= '0' && *tok <= '9'))
             return "element name must not begin with .- or number";
 
-          wdl_xml_element *sub = new wdl_xml_element(tok,start_line,start_col);
+          wdl_xml_element *sub = new wdl_xml_element(tok,start_line,start_col,m_sort_attributes);
           if (elem) elem->elements.Add(sub);
           else element_root = sub;
 
@@ -507,7 +566,6 @@ class wdl_xml_parser {
           {
             return "unknown token in element"; 
           }
-          if (!elem) return NULL; // finish after parsing a top level block
         }
         cnt++;
       }

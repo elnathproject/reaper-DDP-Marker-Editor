@@ -22,7 +22,7 @@ static BSTR SysAllocStringUTF8(const char *str)
   if (!wstr) return NULL;
 
   wstr[0]=0;
-  int a=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,str,slen,wstr, slen<1000?1024:slen+16);
+  int a=MultiByteToWideChar(CP_UTF8,0,str,slen,wstr, slen<1000?1024:slen+16);
   if (!a)
   {
     wstr[0]=0;
@@ -216,7 +216,7 @@ public:
 
     *ppdispParent = NULL;
 
-    if (__CreateStdAccessibleObject)
+    if (__CreateStdAccessibleObject && m_br.vwnd)
     {
       HWND realparent = m_br.vwnd->GetRealParent();
       if (realparent)
@@ -329,7 +329,10 @@ public:
       if (p && *p && txt && *txt)
       {
         char buf[1024];
-        snprintf(buf,sizeof(buf),"%.500s %.500s",p,txt);
+        if (!strcmp(ctltype,"vwnd_iconbutton"))
+          snprintf(buf,sizeof(buf),"%.500s %.500s",txt,p);
+        else
+          snprintf(buf,sizeof(buf),"%.500s %.500s",p,txt);
         *pszOut= SysAllocStringUTF8(buf);
         if (!*pszOut) return E_OUTOFMEMORY;
       }
@@ -543,6 +546,15 @@ public:
     pvarState->vt = VT_I4;
     pvarState->lVal = 0;
     if (!vw->IsVisible()) pvarState->lVal |= STATE_SYSTEM_INVISIBLE;
+    else
+    {
+      WDL_VWnd *par = vw->GetParent();
+      if (!par || par->m_focused_child != -2)
+        pvarState->lVal |= STATE_SYSTEM_FOCUSABLE;
+
+      if (vw->GetRealParent() && GetFocus() == vw->GetRealParent() && (!par || par->EnumChildren(par->m_focused_child) == vw))
+        pvarState->lVal |= STATE_SYSTEM_FOCUSED;
+    }
 
     if (!strcmp(type,"vwnd_iconbutton")) 
     {
@@ -604,7 +616,10 @@ public:
         GetFocus()==m_br.vwnd->GetRealParent())
     {
       pvarFocusChild->vt=VT_I4;
-      pvarFocusChild->lVal = CHILDID_SELF;
+      if (m_br.vwnd->m_focused_child >= 0)
+        pvarFocusChild->lVal = 1+m_br.vwnd->m_focused_child;
+      else
+        pvarFocusChild->lVal = CHILDID_SELF;
     }
     return S_OK;
   }

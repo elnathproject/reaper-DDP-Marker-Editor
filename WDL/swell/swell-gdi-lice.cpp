@@ -31,6 +31,7 @@
 #include "../mutex.h"
 #include "../ptrlist.h"
 #include "../wdlcstring.h"
+#include "../wdlutf8.h"
 
 #include "swell-gdi-internalpool.h"
 
@@ -39,52 +40,90 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_GLYPH_H
+#include FT_BITMAP_H
+#include "../assocarray.h"
+
+#ifdef SWELL_FONTCONFIG
+#include <fontconfig/fontconfig.h>
+#else
+#include "../dirscan.h"
+#endif
 
 static bool s_freetype_failed;
-static FT_Library s_freetype; // todo: TLS for multithread support?
+static FT_Library s_freetype; // todo: TLS for multithread support? -- none of the text drawing is thread safe!
 
-#include "../dirscan.h"
+extern const char *swell_last_font_filename;
 
-static int utf8char(const char *ptr, unsigned short *charOut) // returns char length
+#ifndef SWELL_FREETYPE_CACHE_SIZE
+#define SWELL_FREETYPE_CACHE_SIZE 80
+#endif
+
+class fontConfigCacheEnt
 {
-  const unsigned char *p = (const unsigned char *)ptr;
-  unsigned char tc = *p;
+  public:
+    fontConfigCacheEnt(const char *name, int flags, int w, int h, FT_Face face, const char *fndesc)
+    {
+      m_name = strdup(name);
+      m_flags = flags;
+      m_face = face;
+      m_w=w;
+      m_logh=h;
+      m_fndesc = strdup(fndesc);
+      FT_Reference_Face(m_face);
+    }
+    ~fontConfigCacheEnt() 
+    { 
+      free(m_name); 
+      free(m_fndesc);
+      FT_Done_Face(m_face); 
+    }
 
-  if (tc < 128) 
+    char *m_name;
+    char *m_fndesc;
+    int m_flags, m_w;
+    int m_logh; // can be negative
+    FT_Face m_face;
+};
+
+
+#ifdef SWELL_FONTCONFIG
+
+static FcConfig *s_fontconfig;
+const char *swell_enumFontFiles(int x)
+{
+  if (!s_fontconfig) return NULL;
+
+  static FcPattern *pat;
+  static FcObjectSet *prop;
+  static FcFontSet *fonts;
+  if (x<0)
   {
-    if (charOut) *charOut = (unsigned short) tc;
-    return 1;
+    if (fonts) FcFontSetDestroy(fonts);
+    if (prop) FcObjectSetDestroy(prop);
+    if (pat) FcPatternDestroy(pat);
+    pat=NULL;
+    prop=NULL;
+    fonts=NULL;
+    return NULL;
   }
-  else if (tc < 0xC2) // invalid chars (subsequent in sequence, or overlong which we disable for)
+  if (!pat)
   {
+    pat = FcPatternCreate();
+    prop = FcObjectSetBuild(FC_FAMILY, NULL);
+    fonts = FcFontList(s_fontconfig,pat,prop);
   }
-  else if (tc < 0xE0) // 2 char seq
+  if (fonts && x < fonts->nfont)
   {
-    if (p[1] >= 0x80 && p[1] <= 0xC0)
-    {
-      if (charOut) *charOut = ((tc&0x1f)<<6) | (p[1]&0x3f);
-      return 2;
-    }
+    FcPattern *f = fonts->fonts[x];
+    FcChar8 *fn = NULL;
+    if (FcPatternGetString(f,FC_FAMILY,0,&fn) == FcResultMatch && fn && *fn) 
+    return (const char *)fn;
   }
-  else if (tc < 0xF0) // 3 char seq
-  {
-    if (p[1] >= 0x80 && p[1] <= 0xC0 && p[2] >= 0x80 && p[2] <= 0xC0)
-    {
-      if (charOut) *charOut = ((tc&0xf)<<12) | ((p[1]&0x3f)<<6) | ((p[2]&0x3f));
-      return 3;
-    }
-  }
-  else if (tc < 0xF5) // 4 char seq
-  {
-    if (p[1] >= 0x80 && p[1] <= 0xC0 && p[2] >= 0x80 && p[2] <= 0xC0 && p[3] >= 0x80 && p[3] <= 0xC0)
-    {
-      if (charOut) *charOut = (unsigned short)' '; // dont support 4 byte sequences yet(ever?)
-      return 4;
-    }
-  }  
-  if (charOut) *charOut = (unsigned short) tc;
-  return 1;  
+  
+  return NULL;
 }
+
+#else
 
 static WDL_PtrList<char> s_freetype_fontlist;
 static WDL_PtrList<char> s_freetype_regfonts;
@@ -96,12 +135,6 @@ const char *swell_enumFontFiles(int x)
   return s_freetype_fontlist.Get(x-n1);
 }
 
-static const char *stristr(const char *a, const char *b)
-{
-  const size_t blen = strlen(b);
-  while (*a && strnicmp(a,b,blen)) a++;
-  return *a ? a : NULL;
-}
 
 static void ScanFontDirectory(const char *path, int maxrec=3)
 {
@@ -137,9 +170,13 @@ static void ScanFontDirectory(const char *path, int maxrec=3)
   } while (!ds.Next());
 }
 
-static int sortByFilePart(const char **a, const char **b)
+static int sortByFilePart(const char *a, const char *b)
 {
-  return stricmp(WDL_get_filepart(*a),WDL_get_filepart(*b));
+  return stricmp(WDL_get_filepart(a),WDL_get_filepart(b));
+}
+static int sortByFilePartDeref(const void *a, const void *b)
+{
+  return stricmp(WDL_get_filepart(*(const char **)a),WDL_get_filepart(*(const char **)b));
 }
 
 struct fontScoreMatched {
@@ -154,9 +191,7 @@ struct fontScoreMatched {
 
 };
 
-const char *swell_last_font_filename;
-
-static FT_Face MatchFont(const char *lfFaceName, int weight, int italic, int exact)
+static FT_Face MatchFont(const char *lfFaceName, int weight, int italic, int exact, char *matchFnOut, size_t matchFnOutSize)
 {
   const int fn_len = strlen(lfFaceName), ntab=2;
   WDL_PtrList<char> *tab[ntab]= { &s_freetype_regfonts, &s_freetype_fontlist };
@@ -191,8 +226,8 @@ static FT_Face MatchFont(const char *lfFaceName, int weight, int italic, int exa
         else if (ext > residual && ext <= residual+2)
         {
           char c1 = residual[0],c2=residual[1];
-          if (c1>0) c1=toupper(c1);
-          if (c2>0) c2=toupper(c2);
+          if (c1>0) c1=toupper_safe(c1);
+          if (c2>0) c2=toupper_safe(c2);
           if ((c1 == 'B' || c1 == 'I' || c1 == 'L') &&
               (c2 == 'B' || c2 == 'I' || c2 == 'L' || c2 == '.'))
             dash=residual;
@@ -218,21 +253,21 @@ static FT_Face MatchFont(const char *lfFaceName, int weight, int italic, int exa
 
       while (*dash && *dash != '.')
       {
-        if (*dash > 0 && isalnum(*dash)) s.score2++;
+        if (*dash > 0 && isalnum_safe(*dash)) s.score2++;
         dash++;
       }
 
-      if (stristr(residual,"Regular")) s.score2 -= 7; // ignore "Regular"
-      if (italic && stristr(residual,"Italic")) s.score2 -= 6+7;
-      else if (italic && stristr(residual,"Oblique")) s.score2 -= 7+3; // if Italic isnt available, use Oblique
-      if (weight >= FW_BOLD && stristr(residual,"Bold")) s.score2 -= 4+7;
-      else if (weight <= FW_LIGHT && stristr(residual,"Light")) s.score2 -= 5+7;
+      if (WDL_stristr(residual,"Regular")) s.score2 -= 7; // ignore "Regular"
+      if (italic && WDL_stristr(residual,"Italic")) s.score2 -= 6+7;
+      else if (italic && WDL_stristr(residual,"Oblique")) s.score2 -= 7+3; // if Italic isnt available, use Oblique
+      if (weight >= FW_BOLD && WDL_stristr(residual,"Bold")) s.score2 -= 4+7;
+      else if (weight <= FW_LIGHT && WDL_stristr(residual,"Light")) s.score2 -= 5+7;
 
       if (ext > residual && ext <= residual+2)
       {
         char c1 = residual[0],c2=residual[1];
-        if (c1>0) c1=toupper(c1);
-        if (c2>0) c2=toupper(c2);
+        if (c1>0) c1=toupper_safe(c1);
+        if (c2>0) c2=toupper_safe(c2);
 
         if (weight >= FW_BOLD && (c1 == 'B' || c2 == 'B')) s.score2 -= 2;
         else if (weight <= FW_LIGHT && (c1 == 'L' || c2 == 'L')) s.score2 -= 2;
@@ -250,22 +285,27 @@ static FT_Face MatchFont(const char *lfFaceName, int weight, int italic, int exa
   for (x=0; x < matchlist.GetSize(); x ++)
   {
     const fontScoreMatched *s = matchlist.Get()+x;
-    swell_last_font_filename = s->fn;
  
     FT_Face face=NULL;
     //printf("trying '%s' for '%s' score %d,%d w %d i %d\n",s->fn,lfFaceName,s->score1,s->score2,weight,italic);
     FT_New_Face(s_freetype,s->fn,0,&face);
-    if (face) return face;
+    if (face) 
+    {
+      lstrcpyn_safe(matchFnOut,s->fn,matchFnOutSize);
+      return face;
+    }
   }
   return NULL;
 }
+#endif // !SWELL_FONTCONFIG
 
-#endif
+#endif // SWELL_FREETYPE
 
 HDC SWELL_CreateMemContext(HDC hdc, int w, int h)
 {
   LICE_MemBitmap * bm = new LICE_MemBitmap(w,h);
-  if (!bm) return 0;
+  if (WDL_NOT_NORMALLY(!bm)) return 0;
+  LICE_Clear(bm,LICE_RGBA(0,0,0,0));
 
   HDC__ *ctx=SWELL_GDP_CTX_NEW();
   ctx->surface = bm;
@@ -351,30 +391,111 @@ HGDIOBJ GetStockObject(int wh)
       return &pen;
     }
   }
+  WDL_ASSERT(false);
   return 0;
 }
 
-#define FONTSCALE 0.9
 HFONT CreateFont(int lfHeight, int lfWidth, int lfEscapement, int lfOrientation, int lfWeight, char lfItalic, 
   char lfUnderline, char lfStrikeOut, char lfCharSet, char lfOutPrecision, char lfClipPrecision, 
          char lfQuality, char lfPitchAndFamily, const char *lfFaceName)
 {
-  HGDIOBJ__ *font=NULL;
+  HGDIOBJ__ *font = GDP_OBJECT_NEW();
+  font->typedata = NULL;
+  font->type=TYPE_FONT;
+  font->alpha = 1.0f;
 #ifdef SWELL_FREETYPE
-  FT_Face face=NULL;
   if (!s_freetype_failed && !s_freetype) 
   {
     s_freetype_failed = !!FT_Init_FreeType(&s_freetype);
     if (s_freetype)
     {
+#ifdef SWELL_FONTCONFIG
+      if (!s_fontconfig) s_fontconfig = FcInitLoadConfigAndFonts();
+#else
       ScanFontDirectory("/usr/share/fonts");
 
-      qsort(s_freetype_fontlist.GetList(),s_freetype_fontlist.GetSize(),sizeof(const char *),(int (*)(const void *,const void*))sortByFilePart);
+      qsort(s_freetype_fontlist.GetList(),s_freetype_fontlist.GetSize(),sizeof(const char *),sortByFilePartDeref);
+#endif
     }
   }
-  if (s_freetype)
+  if (lfWidth<0) lfWidth=-lfWidth;
+  if (lfHeight >= -1 && lfHeight <= 1) lfHeight = -12; // reasonable default
+
+  font->wid = lfWidth;
+  font->color = lfHeight;
+
+  static WDL_PtrList<fontConfigCacheEnt> cache;
+  const int cache_flag = wdl_max(lfWeight,0) | (lfItalic ? (1<<30) : 0);
+  FT_Face face=NULL;
+  for (int x=0;x<cache.GetSize();x++)
   {
-    if (!face && lfFaceName && *lfFaceName) face = MatchFont(lfFaceName,lfWeight,lfItalic,0);
+    fontConfigCacheEnt *ent = cache.Get(x);
+    if (ent->m_flags==cache_flag &&
+        ent->m_w == lfWidth &&
+        ent->m_logh == lfHeight &&
+        !strcmp(ent->m_name,lfFaceName?lfFaceName:""))
+    {
+      face = ent->m_face;
+      swell_last_font_filename = ent->m_fndesc;
+      FT_Reference_Face(face);
+      if (x < cache.GetSize()-1) 
+      {
+        cache.Delete(x);
+        cache.Add(ent); // make this cache entry most recent
+      }
+      break;
+    }
+  }
+
+  if (!face && s_freetype)
+  {
+    int face_idx=0;
+    char face_fn[1024];
+    face_fn[0]=0;
+#ifdef SWELL_FONTCONFIG
+    if (!face && s_fontconfig)
+    {
+      FcPattern *pat = FcPatternCreate();
+      if (pat)
+      {
+        if (lfFaceName && *lfFaceName) FcPatternAddString(pat,FC_FAMILY,(FcChar8*)lfFaceName);
+        if (lfWeight > 0)
+        {
+          int wt;
+          if (lfWeight >= FW_HEAVY) wt=FC_WEIGHT_HEAVY;
+          else if (lfWeight >= FW_EXTRABOLD) wt=FC_WEIGHT_EXTRABOLD;
+          else if (lfWeight >= FW_BOLD) wt=FC_WEIGHT_BOLD;
+          else if (lfWeight >= FW_SEMIBOLD) wt=FC_WEIGHT_SEMIBOLD;
+          else if (lfWeight >= FW_MEDIUM) wt=FC_WEIGHT_MEDIUM;
+          else if (lfWeight >= FW_NORMAL) wt=FC_WEIGHT_NORMAL;
+          else if (lfWeight >= FW_LIGHT) wt=FC_WEIGHT_LIGHT;
+          else if (lfWeight >= FW_EXTRALIGHT) wt=FC_WEIGHT_EXTRALIGHT;
+          else wt=FC_WEIGHT_THIN;
+          FcPatternAddInteger(pat,FC_WEIGHT,wt);
+        }
+        if (lfItalic)
+          FcPatternAddInteger(pat,FC_SLANT,FC_SLANT_ITALIC);
+        FcConfigSubstitute(s_fontconfig,pat,FcMatchPattern);
+        FcDefaultSubstitute(pat);
+        FcResult result;
+        FcPattern *hit = FcFontMatch(s_fontconfig,pat,&result);
+        if (hit)
+        {
+          FcChar8 *fn = NULL;
+          if (FcPatternGetString(hit,FC_FILE,0,&fn) == FcResultMatch && fn && *fn) 
+          {
+            if (FcPatternGetInteger(hit,FC_INDEX,0,&face_idx) != FcResultMatch) face_idx=0;
+            FT_New_Face(s_freetype,(const char *)fn,face_idx,&face);
+            if (face) lstrcpyn_safe(face_fn,(const char *)fn,sizeof(face_fn));
+          }
+          FcPatternDestroy(hit);
+        }
+        FcPatternDestroy(pat);
+      }
+    }
+#else
+
+    if (!face && lfFaceName && *lfFaceName) face = MatchFont(lfFaceName,lfWeight,lfItalic,0, face_fn, sizeof(face_fn));
 
     if (!face)
     {
@@ -387,8 +508,8 @@ HFONT CreateFont(int lfHeight, int lfWidth, int lfEscapement, int lfOrientation,
       {
         static const char *ent[2] = { "ft_font_fallback", "ft_font_fallback_fixedwidth" };
         static const char *def[2] = { 
-          "// Cantarell FreeSans DejaVuSans NotoSans LiberationSans Oxygen Arial Verdana", 
-          "// FreeMono DejaVuSansMono NotoMono OxygenMono LiberationMono Courier" 
+          "// LiberationSans Cantarell FreeSans DejaVuSans NotoSans Oxygen Arial Verdana", 
+          "// LiberationMono FreeMono DejaVuSansMono NotoMono OxygenMono Courier" 
         };
         char tmp[1024];
         GetPrivateProfileString(".swell",ent[wl],"",tmp,sizeof(tmp),"");
@@ -417,34 +538,39 @@ HFONT CreateFont(int lfHeight, int lfWidth, int lfEscapement, int lfOrientation,
         const char *l = fallbacklist[wl];
         while (*l && !face)
         {
-          face = MatchFont(l,lfWeight,lfItalic,exact?-1:1);
+          face = MatchFont(l,lfWeight,lfItalic,exact?-1:1, face_fn, sizeof(face_fn));
           l += strlen(l)+1;
         }
       }
     }
+#endif
+
+    if (face)
+    {
+      if (face_idx) snprintf_append(face_fn,sizeof(face_fn)," <%d>",face_idx);
+      fontConfigCacheEnt *ce = new fontConfigCacheEnt(lfFaceName?lfFaceName:"",cache_flag,lfWidth,lfHeight,face, face_fn);
+      cache.Add(ce);
+      if (cache.GetSize()>SWELL_FREETYPE_CACHE_SIZE) cache.Delete(0,true);
+      swell_last_font_filename = ce->m_fndesc;
+
+      int hf64;
+      if (lfHeight > 0)
+        // scale point size so that the height fit in this many pixels
+        hf64 = (int) (lfHeight * (double)face->units_per_EM / (double)(face->height) * 64.0 + 0.5);
+      else
+        hf64 = -lfHeight * 64;
+
+      FT_Set_Char_Size(face,lfWidth*64, hf64,0,0);
+    }
   }
-  
-  if (face)
-  {
-    font = GDP_OBJECT_NEW();
-    font->type=TYPE_FONT;
-    font->typedata = face;
-    font->alpha = 1.0f;
-    ////unsure here
-    if (lfWidth<0) lfWidth=-lfWidth;
-    if (lfHeight<0) lfHeight=-lfHeight;
-    FT_Set_Char_Size(face,lfWidth*64, lfHeight*64,0,0); // 72dpi
-//    FT_Set_Pixel_Sizes(face,0,lfHeight);
-  }
-#else
-  font->type=TYPE_FONT;
+  font->typedata = face;
 #endif
  
   return font;
 }
 
 
-HFONT CreateFontIndirect(LOGFONT *lf)
+HFONT CreateFontIndirect(const LOGFONT *lf)
 {
   return CreateFont(lf->lfHeight, lf->lfWidth,lf->lfEscapement, lf->lfOrientation, lf->lfWeight, lf->lfItalic, 
                     lf->lfUnderline, lf->lfStrikeOut, lf->lfCharSet, lf->lfOutPrecision,lf->lfClipPrecision, 
@@ -453,7 +579,18 @@ HFONT CreateFontIndirect(LOGFONT *lf)
 
 int GetTextFace(HDC ctx, int nCount, LPTSTR lpFaceName)
 {
-  if (lpFaceName) lpFaceName[0]=0;
+  if (lpFaceName && nCount>0) lpFaceName[0]=0;
+#ifdef SWELL_FREETYPE
+  HDC__ *ct=(HDC__*)ctx;
+  if (!HDC_VALID(ct) || WDL_NOT_NORMALLY(nCount<1 || !lpFaceName) || !ct->curfont) return 0;
+
+  const FT_FaceRec *p = (const FT_FaceRec *)ct->curfont->typedata;
+  if (p)
+  {
+    lstrcpyn_safe(lpFaceName, p->family_name, nCount);
+    return 1;
+  }
+#endif
   return 0;
 }
 
@@ -464,7 +601,7 @@ void DeleteObject(HGDIOBJ pen)
     HGDIOBJ__ *p=(HGDIOBJ__ *)pen;
     if (--p->additional_refcnt < 0)
     {
-      if (p->type == TYPE_PEN || p->type == TYPE_BRUSH || p->type == TYPE_FONT || p->type == TYPE_BITMAP)
+      if (WDL_NORMALLY(p->type == TYPE_PEN || p->type == TYPE_BRUSH || p->type == TYPE_FONT || p->type == TYPE_BITMAP))
       {
         if (p->type == TYPE_FONT)
         {
@@ -488,7 +625,6 @@ void DeleteObject(HGDIOBJ pen)
   
         GDP_OBJECT_DELETE(p);
       }
-      // JF> don't free unknown objects, this should never happen anyway: else free(p);
     }
   }
 }
@@ -499,7 +635,7 @@ HGDIOBJ SelectObject(HDC ctx, HGDIOBJ pen)
   HDC__ *c=(HDC__ *)ctx;
   HGDIOBJ__ *p= pen;
   HGDIOBJ__ **mod=0;
-  if (!HDC_VALID(c)||!p) return 0;
+  if (!HDC_VALID(c)||WDL_NOT_NORMALLY(!p)) return 0;
   
   if (p == (HGDIOBJ__ *)TYPE_PEN) mod=&c->curpen;
   else if (p == (HGDIOBJ__ *)TYPE_BRUSH) mod=&c->curbrush;
@@ -757,7 +893,7 @@ void SWELL_LineTo(HDC ctx, int x, int y)
  
 }
 
-void PolyPolyline(HDC ctx, POINT *pts, DWORD *cnts, int nseg)
+void PolyPolyline(HDC ctx, const POINT *pts, const DWORD *cnts, int nseg)
 {
   HDC__ *c=(HDC__ *)ctx;
   if (!HDC_VALID(c)||!HGDIOBJ_VALID(c->curpen,TYPE_PEN)||c->curpen->wid<0||nseg<1) return;
@@ -768,16 +904,15 @@ void PolyPolyline(HDC ctx, POINT *pts, DWORD *cnts, int nseg)
     if (!cnt) continue;
     if (!--cnt) { pts++; continue; }
     
- //   CGContextMoveToPoint(c->ctx,(float)pts->x,(float)pts->y);
+    // todo
     pts++;
     
     while (cnt--)
     {
-//      CGContextAddLineToPoint(c->ctx,(float)pts->x,(float)pts->y);
+      // todo
       pts++;
     }
   }
-//  CGContextStrokePath(c->ctx);
 }
 void *SWELL_GetCtxGC(HDC ctx)
 {
@@ -795,17 +930,25 @@ void SWELL_SetPixel(HDC ctx, int x, int y, int c)
   swell_DirtyContext(ct,x,y,x+1,y+1);
 }
 
-#ifdef SWELL_FREETYPE
 HFONT SWELL_GetDefaultFont()
 {
   static HFONT def;
   if (!def)
   {
-    def = CreateFont(g_swell_ctheme.default_font_size,0,0,0,FW_NORMAL,0,0,0,0,0,0,0,0,g_swell_deffont_face);
+    def = CreateFont(-wdl_abs(g_swell_ctheme.default_font_size),0,0,0,FW_NORMAL,0,0,0,0,0,0,0,0,g_swell_deffont_face);
   }
   return def;
 }
+
+#ifdef SWELL_FREETYPE
+static int swell_ft_mulfix64(int a, int b)
+{
+  const WDL_INT64 c = a * (WDL_INT64) b;
+  // .22 fixed point to integer
+  return (c + (1<<21) - 1) >> 22;
+}
 #endif
+
 
 BOOL GetTextMetrics(HDC ctx, TEXTMETRIC *tm)
 {
@@ -818,66 +961,224 @@ BOOL GetTextMetrics(HDC ctx, TEXTMETRIC *tm)
     tm->tmHeight=8;
     tm->tmAveCharWidth = 8;
   }
-  if (!HDC_VALID(ct)||!tm) return 0;
+  if (!HDC_VALID(ct)||WDL_NOT_NORMALLY(!tm)) return 0;
 
 #ifdef SWELL_FREETYPE
   HGDIOBJ__  *font  = HGDIOBJ_VALID(ct->curfont,TYPE_FONT) ? ct->curfont : SWELL_GetDefaultFont();
   if (font && font->typedata)
   {
     FT_Face face=(FT_Face) font->typedata;
-    tm->tmAscent = face->size->metrics.ascender/64;
-    tm->tmDescent = face->size->metrics.descender/64;
-    tm->tmHeight = face->size->metrics.height/64 + 1;
+    tm->tmAscent = swell_ft_mulfix64(face->ascender, face->size->metrics.y_scale);
+    tm->tmDescent = swell_ft_mulfix64(-face->descender, face->size->metrics.y_scale);
+    tm->tmHeight = tm->tmAscent + tm->tmDescent;
+    tm->tmInternalLeading = tm->tmHeight - face->size->metrics.y_ppem;
     tm->tmAveCharWidth = face->size->metrics.height / 112;
-    tm->tmInternalLeading=0;
+
+    if (tm->tmInternalLeading<0) tm->tmInternalLeading=0;
   }
 #endif
   
   return 1;
 }
 
+#ifdef SWELL_FREETYPE
+
+static WDL_PtrList<HGDIOBJ__> s_glyph_font_fallbacks;
+static void init_glyph_fallbacks()
+{
+  static bool s_init;
+  if (s_init) return;
+  s_init = true;
+  const char *n = "missing_glyph_fontlist";
+  char buf[8192];
+  GetPrivateProfileString(".swell",n,"",buf,sizeof(buf),"");
+  if (!buf[0])
+  {
+    WritePrivateProfileString(".swell",n,"# semicolon delimited list of fonts for missing glyphs, e.g. Noto Sans CJK SC;Noto Sans CJK HK","");
+    return;
+  }
+
+  char *p = buf;
+  while (*p && *p != '#')
+  {
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p || *p == '#') break;
+    char *np = p;
+    while (*np && *np != '#' && *np != ';') np++;
+    char *ep = np - 1;
+    if (*np == '#') *np = 0;
+    else if (*np) *np++ = 0;
+
+    while (ep >= p && (*ep == '\t' || *ep == ' ')) *ep-- = 0;
+    if (*p)
+    {
+      HFONT f = CreateFont(-16,0,0,0,0,0,0,0,0,0,0,0,0,p);
+      if (f) s_glyph_font_fallbacks.Add(f);
+    }
+    p = np;
+  }
+}
+
+class swell_glyph_cache
+{
+public:
+  struct glyph
+  {
+    FT_Glyph_Metrics metrics;
+    FT_Bitmap bitmap;
+    int bitmap_left, bitmap_top;
+  };
+
+  swell_glyph_cache() : m_glyphs(free_glyph), m_bytes(0)
+  {
+    memset(&m_size,0,sizeof(m_size));
+  }
+
+  static void free_glyph(glyph *p)
+  {
+    FT_Bitmap_Done(s_freetype,&p->bitmap);
+    delete p;
+  }
+
+  static void destroy(void *p)
+  {
+    delete (swell_glyph_cache *)((FT_Face)p)->generic.data;
+  }
+
+  glyph *get(FT_Face face, int c, int flags)
+  {
+    const FT_Size_Metrics &size = face->size->metrics;
+    if (m_size.x_ppem != size.x_ppem || m_size.y_ppem != size.y_ppem ||
+        m_size.x_scale != size.x_scale || m_size.y_scale != size.y_scale)
+    {
+      m_glyphs.DeleteAll();
+      m_bytes=0;
+      m_size=size;
+    }
+    const int key = c*2 + (flags == FT_LOAD_RENDER);
+    glyph *p = m_glyphs.Get(key);
+    if (p) return p;
+    if (FT_Load_Char(face,c,flags)) return NULL;
+    FT_GlyphSlot slot = face->glyph;
+    m_uncached.metrics = slot->metrics;
+    m_uncached.bitmap = slot->bitmap;
+    m_uncached.bitmap_left = slot->bitmap_left;
+    m_uncached.bitmap_top = slot->bitmap_top;
+    const size_t max_bytes = 128*1024;
+    const size_t bytes = sizeof(glyph) + (size_t)abs(slot->bitmap.pitch) * slot->bitmap.rows;
+    if (bytes > max_bytes) return &m_uncached;
+    if (m_glyphs.GetSize() >= 256 || m_bytes + bytes > max_bytes)
+    {
+      m_glyphs.DeleteAll();
+      m_bytes=0;
+    }
+    p = new glyph;
+    *p = m_uncached;
+    memset(&p->bitmap,0,sizeof(p->bitmap));
+    if (FT_Bitmap_Copy(s_freetype,&slot->bitmap,&p->bitmap))
+    {
+      FT_Bitmap_Done(s_freetype,&p->bitmap);
+      delete p;
+      return &m_uncached;
+    }
+    m_bytes += bytes;
+    m_glyphs.Insert(key,p);
+    return p;
+  }
+
+private:
+  WDL_IntKeyedArray<glyph *> m_glyphs;
+  FT_Size_Metrics m_size;
+  size_t m_bytes;
+  glyph m_uncached;
+};
+
+static swell_glyph_cache::glyph *Load_Char(FT_Face face, int c, int flags)
+{
+  swell_glyph_cache *cache = (swell_glyph_cache *)face->generic.data;
+  if (!cache)
+  {
+    cache = new swell_glyph_cache;
+    face->generic.data = cache;
+    face->generic.finalizer = swell_glyph_cache::destroy;
+  }
+  return cache->get(face,c,flags);
+}
+
+static swell_glyph_cache::glyph *Load_Char_Fallback(HGDIOBJ__ *srcfont, FT_Face face, int c, int flags)
+{
+  if (!FT_Get_Char_Index(face,c))
+  {
+    init_glyph_fallbacks();
+    // try fallbacks
+    for (int i = 0; i < s_glyph_font_fallbacks.GetSize(); i ++)
+    {
+      HGDIOBJ__ *p = s_glyph_font_fallbacks.Get(i);
+      if (WDL_NORMALLY(p && HGDIOBJ_VALID(p,TYPE_FONT)))
+      {
+        FT_Face f=(FT_Face) p->typedata;
+        if (f && FT_Get_Char_Index(f,c))
+        {
+          if (WDL_NORMALLY(srcfont))
+          {
+            int lfHeight = srcfont->color, lfWidth = srcfont->wid, hf64;
+            if (lfHeight > 0)
+              hf64 = (int) (lfHeight * (double)f->units_per_EM / (double)(f->height) * 64.0 + 0.5);
+            else
+              hf64 = -lfHeight * 64;
+            FT_Set_Char_Size(f,lfWidth*64, hf64,0,0);
+          }
+
+          swell_glyph_cache::glyph *g = Load_Char(f,c,flags);
+          if (g) return g;
+        }
+      }
+    }
+  }
+
+  return Load_Char(face,c,flags);
+}
+#endif
 
 int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
 {
+  WDL_ASSERT((align & DT_SINGLELINE) || !(align & (DT_VCENTER | DT_BOTTOM)));
+  // if DT_CALCRECT and DT_WORDBREAK, rect must be provided
+  WDL_ASSERT((align&(DT_CALCRECT|DT_WORDBREAK)) != (DT_CALCRECT|DT_WORDBREAK) ||
+    (r && r->right > r->left && r->bottom > r->top));
+
   HDC__ *ct=(HDC__ *)ctx;
-  if (!r) return 0;
+  if (WDL_NOT_NORMALLY(!r)) return 0;
 
   int lineh = 8;
   int charw = 8;
 
   HGDIOBJ__  *font  = NULL;
+  int ascent=8, descent=0;
 #ifdef SWELL_FREETYPE
-  int ascent=0;
   font  = HDC_VALID(ct) && HGDIOBJ_VALID(ct->curfont,TYPE_FONT) ? ct->curfont : SWELL_GetDefaultFont();
   FT_Face face = NULL;
   if (font && font->typedata) 
   {
     face=(FT_Face)font->typedata;
-    lineh = face->size->metrics.height/64;
-    ascent = face->size->metrics.ascender/64;
+    lineh = swell_ft_mulfix64(face->height, face->size->metrics.y_scale);
+    ascent = swell_ft_mulfix64(face->ascender, face->size->metrics.y_scale);
+    descent = swell_ft_mulfix64(face->descender, face->size->metrics.y_scale);
     charw = face->size->metrics.height / 112;
   }
 #endif
 
   if (align&DT_CALCRECT)
   {
-    if (!font && (align&DT_SINGLELINE))
-    {
-      r->right = r->left + ( buflen < 0 ? strlen(buf) : buflen ) * charw;
-      int h = r->right ? lineh:0;
-      r->bottom = r->top+h;
-      return h;
-    }
-
     int xpos=0;
     int ypos=0;
 
     r->bottom=r->top;
+    r->right=r->left;
     bool in_prefix=false;
     while (buflen && *buf) // if buflen<0, go forever
     {
-      unsigned short c=0;
-      int charlen = utf8char(buf,&c);
+      int c=0, charlen = wdl_utf8_parsechar(buf,&c);
       buf+=charlen;
       if (buflen > 0) 
       {
@@ -892,6 +1193,8 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
         continue;
       }
       in_prefix=false;
+
+      if (c == '\n' && (align & DT_SINGLELINE)) c=' ';
  
       if (c == '\n') { ypos += lineh; xpos=0; }
       else if (c != '\r')
@@ -899,10 +1202,10 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
         if (font)
         {
 #ifdef SWELL_FREETYPE
-          if (c != '\t' && !FT_Load_Char(face, c, FT_LOAD_DEFAULT) && face->glyph)
+          swell_glyph_cache::glyph *g = c == '\t' ? NULL : Load_Char_Fallback(font,face,c,FT_LOAD_DEFAULT);
+          if (g)
           {
             // measure character
-            FT_GlyphSlot g = face->glyph;
             int rext = xpos;
             if ((align&(DT_BOTTOM|DT_VCENTER|DT_CENTER|DT_RIGHT))!=DT_RIGHT)
               rext += (g->metrics.width + g->metrics.horiBearingX)/64;
@@ -911,14 +1214,15 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
             if (rext<xpos) rext=xpos;
             if (r->left+rext > r->right) r->right = r->left+rext;
 
-            int bext = r->top + ypos + lineh; // ascent + (g->metrics.height - g->metrics.horiBearingY)/64;
+            int bext = r->top + ypos + ascent - descent;
             if (bext > r->bottom) r->bottom = bext;
             continue;
           }
 #endif
         }
         xpos += c=='\t' ? charw*5 : charw;
-        if (r->top + ypos + lineh > r->bottom) r->bottom = r->top+ypos+lineh;
+        int bext = r->top + ypos + ascent - descent;
+        if (bext > r->bottom) r->bottom = bext;
         if (r->left+xpos>r->right) r->right=r->left+xpos;
       }
     }
@@ -940,7 +1244,7 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
 
   int xpos = use_r.left;
   int ypos = use_r.top;
-  if (align&(DT_CENTER|DT_VCENTER|DT_RIGHT|DT_BOTTOM))
+  if ((align & DT_SINGLELINE) && (align&(DT_CENTER|DT_VCENTER|DT_RIGHT|DT_BOTTOM)) )
   {
     RECT tr={0,};
     DrawText(ctx,buf,buflen,&tr,align|DT_CALCRECT);
@@ -976,11 +1280,30 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
 
   int left_xpos = xpos,start_ypos = ypos, max_ypos=ypos,max_xpos=0;
   bool in_prefix=false;
+  bool is_start_of_line = !(align & DT_SINGLELINE);
 
   while (buflen && *buf)
   {
-    unsigned short c=0;
-    int  charlen = utf8char(buf,&c);
+    if (is_start_of_line)
+    {
+      WDL_ASSERT(!(align&DT_SINGLELINE));
+      if (align & (DT_RIGHT|DT_CENTER))
+      {
+        int x;
+        for (x = 0; (buflen<0 || x < buflen) && buf[x] && buf[x] != '\n'; x++);
+        if (x>0)
+        {
+          RECT tr={0,};
+          DrawText(ctx,buf,x,&tr,(align&DT_NOPREFIX)|DT_SINGLELINE|DT_CALCRECT);
+          if (align&DT_CENTER)
+            xpos -= ((tr.right-tr.left) - (use_r.right-use_r.left))/2;
+          else if (align&DT_RIGHT)
+            xpos += (use_r.right-use_r.left) - (tr.right-tr.left);
+        }
+      }
+      is_start_of_line = false;
+    }
+    int c=0, charlen = wdl_utf8_parsechar(buf,&c);
     if (buflen>0)
     {
       buflen -= charlen;
@@ -997,7 +1320,9 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
     }
     in_prefix=false;
 
-    if (c=='\n' && !(align&DT_SINGLELINE)) { xpos=left_xpos; ypos+=lineh; }
+    if (c == '\n' && (align & DT_SINGLELINE)) c=' ';
+
+    if (c =='\n') { xpos=left_xpos; ypos+=lineh; is_start_of_line = true; }
     else if (c=='\r')  {} 
     else 
     {
@@ -1005,11 +1330,11 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
       if (font)
       {
 #ifdef SWELL_FREETYPE
-        if (c != '\t' && !FT_Load_Char(face, c, FT_LOAD_RENDER) && face->glyph)
+        swell_glyph_cache::glyph *g = c == '\t' ? NULL : Load_Char_Fallback(font,face,c,FT_LOAD_RENDER);
+        if (g)
         {
-          FT_GlyphSlot g = face->glyph;
           const int ha = g->metrics.horiAdvance/64;
-          if (bgmode==OPAQUE) LICE_FillRect(surface,xpos,ypos,ha,lineh,bgcol,1.0f,LICE_BLIT_MODE_COPY);
+          if (bgmode==OPAQUE) LICE_FillRect(surface,xpos,ypos,ha,(align & DT_SINGLELINE) ? (ascent-descent) : lineh,bgcol,1.0f,LICE_BLIT_MODE_COPY);
   
           if (g->bitmap.pixel_mode == FT_PIXEL_MODE_MONO)
           {
@@ -1031,7 +1356,7 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
           if (rext<=xpos) rext=xpos + ha;
           if (rext > max_xpos) max_xpos=rext;
           xpos += ha;
-          const int bext = ypos + lineh;
+          const int bext = ypos + ascent-descent;
           if (max_ypos < bext) max_ypos=bext;
           needr=false;
         }
@@ -1042,19 +1367,19 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
       {
         if (c=='\t') 
         {
-          if (bgmode==OPAQUE) LICE_FillRect(surface,xpos,ypos,charw*5,lineh,bgcol,1.0f,LICE_BLIT_MODE_COPY);
+          if (bgmode==OPAQUE) LICE_FillRect(surface,xpos,ypos,charw*5,(align & DT_SINGLELINE) ? (ascent-descent) : lineh,bgcol,1.0f,LICE_BLIT_MODE_COPY);
           xpos+=charw*5;
          
-          const int bext = ypos+lineh;
+          const int bext = ypos+ascent-descent;
           if (max_ypos < bext) max_ypos=bext;
         }
         else 
         {
-          if (bgmode==OPAQUE) LICE_FillRect(surface,xpos,ypos,charw,lineh,bgcol,1.0f,LICE_BLIT_MODE_COPY);
+          if (bgmode==OPAQUE) LICE_FillRect(surface,xpos,ypos,charw,(align & DT_SINGLELINE) ? (ascent-descent) : lineh,bgcol,1.0f,LICE_BLIT_MODE_COPY);
           LICE_DrawChar(surface,xpos,ypos,c,fgcol,1.0f,LICE_BLIT_MODE_COPY);
-          if (doUl) LICE_Line(surface,xpos,ypos+lineh+1,xpos+charw,ypos+lineh+1,fgcol,1.0f,LICE_BLIT_MODE_COPY,false);
+          if (doUl) LICE_Line(surface,xpos,ypos+(ascent-descent)+1,xpos+charw,ypos+(ascent-descent)+1,fgcol,1.0f,LICE_BLIT_MODE_COPY,false);
   
-          const int bext=ypos+lineh+(doUl ? 2:1);
+          const int bext=ypos+ascent-descent+(doUl ? 2:1);
           if (max_ypos < bext) max_ypos=bext;
           xpos+=charw;
         }
@@ -1101,8 +1426,14 @@ HICON LoadNamedImage(const char *name, bool alphaFromMask)
   {
     GetModuleFileName(NULL,buf,sizeof(buf));
     WDL_remove_filepart(buf);
-    snprintf_append(buf,sizeof(buf),"/Resources/%s.ico",name);
+    snprintf_append(buf,sizeof(buf),"/Resources/%s.png",name);
     pb = gdk_pixbuf_new_from_file(buf,NULL);
+    if (!pb)
+    {
+      WDL_remove_fileext(buf);
+      lstrcatn(buf,".ico",sizeof(buf));
+      pb = gdk_pixbuf_new_from_file(buf,NULL);
+    }
     if (!pb)
     {
       WDL_remove_fileext(buf);
@@ -1147,7 +1478,7 @@ HICON LoadNamedImage(const char *name, bool alphaFromMask)
         ret->wid=1;
         ret->typedata = bm;
       }
-      else delete wr;
+      else delete bm;
     }
     g_object_unref(pb);
     return ret;
@@ -1176,13 +1507,21 @@ void DrawImageInRect(HDC hdcOut, HICON in, const RECT *r)
 BOOL GetObject(HICON icon, int bmsz, void *_bm)
 {
   memset(_bm,0,bmsz);
-  if (bmsz != sizeof(BITMAP)) return false;
+  if (WDL_NOT_NORMALLY(bmsz < 2*(int)sizeof(LONG))) return false;
   BITMAP *bm=(BITMAP *)_bm;
   HGDIOBJ__ *i = (HGDIOBJ__ *)icon;
   if (!HGDIOBJ_VALID(i,TYPE_BITMAP) || !i->typedata) return false;
 
   bm->bmWidth = ((LICE_IBitmap *)i->typedata)->getWidth();
   bm->bmHeight = ((LICE_IBitmap *)i->typedata)->getHeight();
+
+  if (bmsz >= (int)sizeof(BITMAP))
+  {
+    bm->bmWidthBytes = ((LICE_IBitmap *)i->typedata)->getRowSpan()*4;
+    bm->bmPlanes = 1;
+    bm->bmBitsPixel = 32;
+    bm->bmBits = ((LICE_IBitmap *)i->typedata)->getBits();
+  }
 
   return true;
 }
@@ -1218,7 +1557,7 @@ void BitBlt(HDC hdcOut, int x, int y, int w, int h, HDC hdcIn, int xin, int yin,
   LICE_Blit(out->surface,in->surface,
             x+out->surface_offs.x,y+out->surface_offs.y,
             xin+in->surface_offs.x,yin+in->surface_offs.y,w,h,
-            1.0f,LICE_BLIT_MODE_COPY);
+            1.0f,LICE_BLIT_MODE_COPY | (mode == (int)SRCCOPY_USEALPHACHAN ? LICE_BLIT_USE_ALPHA : 0));
   swell_DirtyContext(out,x,y,x+w,y+h);
 }
 
@@ -1245,7 +1584,7 @@ void StretchBlt(HDC hdcOut, int x, int y, int w, int h, HDC hdcIn, int xin, int 
   LICE_ScaledBlit(out->surface,in->surface,
             x+out->surface_offs.x,y+out->surface_offs.y,w,h,
             xin+in->surface_offs.x,yin+in->surface_offs.y,srcw,srch,
-            1.0f,LICE_BLIT_MODE_COPY);
+            1.0f,LICE_BLIT_MODE_COPY | (mode == (int)SRCCOPY_USEALPHACHAN ? LICE_BLIT_USE_ALPHA : 0));
   swell_DirtyContext(out,x,y,x+w,y+h);
 }
 
@@ -1268,21 +1607,39 @@ HGDIOBJ SWELL_CloneGDIObject(HGDIOBJ a)
 
 void SWELL_PushClipRegion(HDC ctx)
 {
-//  HDC__ *ct=(HDC__ *)ctx;
-//  if (ct && ct->ctx) CGContextSaveGState(ct->ctx);
+  HDC__ *ct=(HDC__ *)ctx;
+  if (ct && ct->surface && WDL_NORMALLY(!ct->surface_save))
+  {
+    ct->surface_save = ct->surface;
+    ct->surface_offs_save = ct->surface_offs;
+  }
 }
 
 void SWELL_SetClipRegion(HDC ctx, const RECT *r)
 {
-//  HDC__ *ct=(HDC__ *)ctx;
-//  if (ct && ct->ctx) CGContextClipToRect(ct->ctx,CGRectMake(r->left,r->top,r->right-r->left,r->bottom-r->top));
-
+  HDC__ *ct=(HDC__ *)ctx;
+  if (ct && ct->surface && WDL_NORMALLY(ct->surface == ct->surface_save))
+  {
+    int xo = r->left + ct->surface_offs.x, yo = r->top + ct->surface_offs.y;
+    int w = r->right - r->left, h = r->bottom - r->top;
+    if (xo < 0) { w += xo; xo = 0; }
+    if (yo < 0) { h += yo; yo = 0; }
+    ct->surface=new LICE_SubBitmap(ct->surface_save, xo, yo, w, h);
+    ct->surface_offs.x -= xo;
+    ct->surface_offs.y -= yo;
+  }
 }
 
 void SWELL_PopClipRegion(HDC ctx)
 {
-//  HDC__ *ct=(HDC__ *)ctx;
-//  if (ct && ct->ctx) CGContextRestoreGState(ct->ctx);
+  HDC__ *ct=(HDC__ *)ctx;
+  if (ct && WDL_NORMALLY(ct->surface_save))
+  {
+    if (ct->surface != ct->surface_save) delete ct->surface;
+    ct->surface = ct->surface_save;
+    ct->surface_offs = ct->surface_offs_save;
+    ct->surface_save = NULL;
+  }
 }
 
 void *SWELL_GetCtxFrameBuffer(HDC ctx)
@@ -1304,7 +1661,7 @@ struct swell_gdpLocalContext
 
 HDC SWELL_internalGetWindowDC(HWND h, bool calcsize_on_first)
 {
-  if (!h) return NULL;
+  if (WDL_NOT_NORMALLY(!h)) return NULL;
 
   int xoffs=0,yoffs=0;
   int wndw = h->m_position.right-h->m_position.left;
@@ -1312,14 +1669,22 @@ HDC SWELL_internalGetWindowDC(HWND h, bool calcsize_on_first)
 
   bool vis=true;
   HWND starth = h;
+  int ltrim=0, ttrim=0, rtrim=0, btrim=0;
   for (;;)
   {
     if ((calcsize_on_first || h!=starth)  && h->m_wndproc)
     {
+      starth->Retain();
+      h->Retain();
       RECT r;
       GetWindowContentViewRect(h,&r);
       NCCALCSIZE_PARAMS p={{r,},};
-      h->m_wndproc(h,WM_NCCALCSIZE,FALSE,(LPARAM)&p);
+      if (!h->m_hashaddestroy && !starth->m_hashaddestroy && h->m_wndproc)
+        h->m_wndproc(h,WM_NCCALCSIZE,FALSE,(LPARAM)&p);
+      const bool destroyed = h->m_hashaddestroy || starth->m_hashaddestroy;
+      h->Release();
+      starth->Release();
+      if (destroyed) return NULL;
       RECT r2=r;
       r=p.rgrc[0];
 
@@ -1338,22 +1703,29 @@ HDC SWELL_internalGetWindowDC(HWND h, bool calcsize_on_first)
 
     xoffs += h->m_position.left;
     yoffs += h->m_position.top;
+
+    ltrim = wdl_max(ltrim, -xoffs);
+    ttrim = wdl_max(ttrim, -yoffs);
+    rtrim = wdl_max(rtrim, xoffs+wndw - h->m_position.right);
+    btrim = wdl_max(btrim, yoffs+wndh - h->m_position.bottom);
+
     h = h->m_parent;
   }
 
   swell_gdpLocalContext *p = (swell_gdpLocalContext*)SWELL_GDP_CTX_NEW();
 
-  p->clipr.left=p->clipr.right=xoffs;
-  p->clipr.top=p->clipr.bottom=yoffs;
+  p->clipr.left=p->clipr.right=xoffs + ltrim;
+  p->clipr.top=p->clipr.bottom=yoffs + ttrim;
 
   if (h->m_backingstore && vis)
   {
-    p->ctx.surface=new LICE_SubBitmap(h->m_backingstore,xoffs,yoffs,wndw,wndh);
+    p->ctx.surface = swell_oswindow_acquire_bitmap(h->m_backingstore,
+        xoffs+ltrim, yoffs+ttrim, wndw-ltrim-rtrim, wndh-ttrim-btrim);
     p->clipr.right += p->ctx.surface->getWidth();
     p->clipr.bottom += p->ctx.surface->getHeight();
   }
-  if (xoffs<0) p->ctx.surface_offs.x = xoffs;
-  if (yoffs<0) p->ctx.surface_offs.y = yoffs;
+  p->ctx.surface_offs.x = wdl_min(xoffs, -ltrim);
+  p->ctx.surface_offs.y = wdl_min(yoffs, -ttrim);
 
   p->ctx.curfont = starth->m_font;
   // todo: other GDI defaults?
@@ -1372,36 +1744,28 @@ HDC GetDC(HWND h)
 
 void ReleaseDC(HWND h, HDC hdc)
 {
-  if (!h || !HDC_VALID(hdc)) return;
+  if (WDL_NOT_NORMALLY(!h) || !HDC_VALID(hdc)) return;
   swell_gdpLocalContext *p = (swell_gdpLocalContext*)hdc;
-
-
-  if (!h->m_paintctx)
+  HWND par = h;
+  while (par && !par->m_backingstore) par=par->m_parent;
+  RECT r = p->clipr;
+  if (p->ctx.dirty_rect_valid)
   {
     // handle blitting?
-    HWND par = h;
-    while (par && !par->m_backingstore) par=par->m_parent;
-    if (par) 
-    {
-      if (p->ctx.dirty_rect_valid)
-      {
-        RECT r = p->clipr, dr=p->ctx.dirty_rect; 
-        dr.left += r.left;
-        dr.top += r.top;
-        dr.right += r.left;
-        dr.bottom += r.top;
+    RECT dr=p->ctx.dirty_rect;
+    dr.left += r.left;
+    dr.top += r.top;
+    dr.right += r.left;
+    dr.bottom += r.top;
 #if 1
-        if (dr.left > r.left) r.left=dr.left;
-        if (dr.top > r.top) r.top=dr.top;
-        if (dr.right < r.right) r.right=dr.right;
-        if (dr.bottom < r.bottom) r.bottom=dr.bottom;
+    if (dr.left > r.left) r.left=dr.left;
+    if (dr.top > r.top) r.top=dr.top;
+    if (dr.right < r.right) r.right=dr.right;
+    if (dr.bottom < r.bottom) r.bottom=dr.bottom;
 #endif
-
-        if (r.top<r.bottom && r.left<r.right) swell_oswindow_updatetoscreen(par,&r);
-      }
-    }
   }
-  delete p->ctx.surface;
+  swell_oswindow_release_bitmap(h->m_paintctx ? NULL : par, p->ctx.surface,
+      p->ctx.dirty_rect_valid ? &r : NULL);
   SWELL_GDP_CTX_DELETE(hdc);
 }
 
@@ -1409,10 +1773,10 @@ void ReleaseDC(HWND h, HDC hdc)
 
 HDC BeginPaint(HWND hwnd, PAINTSTRUCT *ps)
 {
-  if (!ps) return 0;
+  if (WDL_NOT_NORMALLY(!ps)) return 0;
   memset(ps,0,sizeof(PAINTSTRUCT));
-  if (!hwnd) return 0;
-  if (!hwnd->m_paintctx) return NULL;
+  if (WDL_NOT_NORMALLY(!hwnd)) return 0;
+  if (WDL_NOT_NORMALLY(!hwnd->m_paintctx)) return NULL;
 
   swell_gdpLocalContext *ctx = (swell_gdpLocalContext *)hwnd->m_paintctx;
   ps->rcPaint = ctx->clipr;
@@ -1424,13 +1788,21 @@ HDC BeginPaint(HWND hwnd, PAINTSTRUCT *ps)
 // paint hwnd into bmout, where bmout points at bmout_xpos,bmout_ypos in window coordinates
 void SWELL_internalLICEpaint(HWND hwnd, LICE_IBitmap *bmout, int bmout_xpos, int bmout_ypos, bool forceref)
 {
+#ifdef _DEBUG
+  extern int g_swell_in_paint;
+  g_swell_in_paint++;
+#endif
   // todo: check to see if any children completely intersect clip region, if so then we don't need to render ourselves
   // todo: opaque flag for windows? (to disable above behavior)
   // todo: implement/use per-window backing store.
   //   we would want to only really use them for top level windows, and on those, only update windows (and children of windows) who had backingstore invalidated.
   if (hwnd->m_invalidated) forceref=true;
+  const bool child_invalidated = hwnd->m_child_invalidated;
+  hwnd->m_invalidated = hwnd->m_child_invalidated = false;
 
-  if (forceref || hwnd->m_child_invalidated)
+  int calced_w = -1, calced_h = -1;
+  bool okToClearChild=true;
+  if (forceref || child_invalidated)
   {
     swell_gdpLocalContext ctx;
     memset(&ctx,0,sizeof(ctx));
@@ -1448,35 +1820,52 @@ void SWELL_internalLICEpaint(HWND hwnd, LICE_IBitmap *bmout, int bmout_xpos, int
     LICE_SubBitmap tmpsub(NULL,0,0,0,0);
     if (hwnd->m_wndproc) // this happens after m_paintctx is set -- that way GetWindowDC()/GetDC()/ReleaseDC() know to not actually update the screen
     {
-      RECT r;
-      GetWindowContentViewRect(hwnd,&r);
-      r.right-=r.left; r.bottom-=r.top; r.left=r.top=0;
-      NCCALCSIZE_PARAMS p={{r,},};
-      hwnd->m_wndproc(hwnd,WM_NCCALCSIZE,FALSE,(LPARAM)&p);
-      RECT r2=r;
-      r = p.rgrc[0];
-      if (forceref) hwnd->m_wndproc(hwnd,WM_NCPAINT,(WPARAM)1,0);
+      RECT r2;
+      GetWindowContentViewRect(hwnd,&r2);
+      WinOffsetRect(&r2,-r2.left,-r2.top);
 
-      if (r.left!=r2.left) {} // todo: adjust drawing offsets, clip rects, accordingly
-      if (r.top!=r2.top) {} // todo: adjust drawing offsets, clip rects, accordingly
-      int dx = r.left-r2.left,dy=r.top-r2.top;
-      // dx,dy is offset from the window's root of 
+      NCCALCSIZE_PARAMS p;
+      memset(&p,0,sizeof(p));
+      p.rgrc[0]=r2;
+      SendMessage(hwnd,WM_NCCALCSIZE,FALSE,(LPARAM)&p);
+      RECT r = p.rgrc[0];
+      calced_w = r.right-r.left;
+      calced_h = r.bottom-r.top;
+      if (forceref) SendMessage(hwnd,WM_NCPAINT,(WPARAM)1,0);
+      if (hwnd->m_hashaddestroy)
+      {
+        hwnd->m_paintctx = oldpaintctx;
+        goto done;
+      }
+
+      // dx,dy is offset from the window's nonclient root
+      const int dx = r.left-r2.left,dy=r.top-r2.top;
+
+      WinOffsetRect(&ctx.clipr,-dx,-dy);
+      ctx.ctx.surface_offs.x += dx;
+      ctx.ctx.surface_offs.y += dy;
       bmout_xpos -= dx;
       bmout_ypos -= dy;
 
-      if (dx||dy)
+      // make sure we can't overwrite the nonclient area
+      const int xo = wdl_max(-bmout_xpos,0), yo = wdl_max(-bmout_ypos,0);
+      if (xo || yo)
       {
         tmpsub.m_parent = ctx.ctx.surface;
-        tmpsub.m_x = dx;
-        tmpsub.m_y = dy;
-        tmpsub.m_w = ctx.ctx.surface->getWidth()-dx;
-        tmpsub.m_h = ctx.ctx.surface->getHeight()-dy;
+        tmpsub.m_x = xo;
+        tmpsub.m_y = yo;
+        tmpsub.m_w = ctx.ctx.surface->getWidth()-xo;
+        tmpsub.m_h = ctx.ctx.surface->getHeight()-yo;
         if (tmpsub.m_w<0) tmpsub.m_w=0;
         if (tmpsub.m_h<0) tmpsub.m_h=0;
         ctx.ctx.surface = &tmpsub;
+        ctx.ctx.surface_offs.x -= xo;
+        ctx.ctx.surface_offs.y -= yo;
       }
 
-      // adjust clip rects for right/bottom extents
+      // constrain clip rect to right/bottom extents
+      if (ctx.clipr.left < 0) ctx.clipr.left=0;
+      if (ctx.clipr.top < 0) ctx.clipr.top=0;
       int newr = r.right-r.left;
       if (ctx.clipr.right > newr) ctx.clipr.right=newr;
       int newb = r.bottom-r.top;
@@ -1489,27 +1878,37 @@ void SWELL_internalLICEpaint(HWND hwnd, LICE_IBitmap *bmout, int bmout_xpos, int
       if (hwnd->m_wndproc && ctx.clipr.right > ctx.clipr.left && ctx.clipr.bottom > ctx.clipr.top) 
       {
         ctx.ctx.curfont = hwnd->m_font;
-        hwnd->m_wndproc(hwnd,WM_PAINT,(WPARAM)&ctx,0);
+        SendMessage(hwnd,WM_PAINT,(WPARAM)&ctx,0);
       }
 
-       hwnd->m_paintctx = oldpaintctx;
+      hwnd->m_paintctx = oldpaintctx;
+      if (hwnd->m_hashaddestroy) goto done;
    
       // it might be good to blit here on some OSes, rather than from the top level caller...
-      hwnd->m_invalidated=false;
     }
   }
 
-  bool okToClearChild=true;
-  if (forceref || hwnd->m_child_invalidated)
+  if (forceref || child_invalidated)
   {
     HWND h = hwnd->m_children;
     while (h) 
     {
       if (h->m_visible && (forceref || h->m_invalidated||h->m_child_invalidated))
       {
-        int width = h->m_position.right - h->m_position.left, 
-            height = h->m_position.bottom - h->m_position.top; // max width possible for this window
-        int xp = h->m_position.left - bmout_xpos, yp = h->m_position.top - bmout_ypos;
+        RECT cr = h->m_position;
+        int width = cr.right - cr.left, height = cr.bottom - cr.top; // max width possible for this window
+        int xp = cr.left, yp = cr.top;
+        int extra_xo = 0, extra_yo = 0;
+        if (calced_w >= 0 && calced_h >= 0)
+        {
+          if (xp < 0) { extra_xo = xp; width += extra_xo; xp = 0; }
+          if (yp < 0) { extra_yo = yp; height += extra_yo; yp = 0; }
+          if (xp + width > calced_w) width = calced_w - xp;
+          if (yp + height > calced_h) height = calced_h - yp;
+        }
+
+        xp -= bmout_xpos;
+        yp -= bmout_ypos;
 
         if (okToClearChild && !forceref)
         {
@@ -1525,21 +1924,39 @@ void SWELL_internalLICEpaint(HWND hwnd, LICE_IBitmap *bmout, int bmout_xpos, int
         if (yp<0) height+=yp;
         else { suby=yp; yp=0; }
 
-        LICE_SubBitmap subbm(bmout,subx,suby,width,height); // the right/bottom will automatically be clipped to the clip rect etc
-        if (subbm.getWidth()>0 && subbm.getHeight()>0)
-          SWELL_internalLICEpaint(h,&subbm,-xp,-yp,forceref);
+        if (width > 0 && height > 0)
+        {
+          LICE_SubBitmap subbm(bmout,subx,suby,width,height); // the right/bottom will automatically be clipped to the clip rect etc
+          if (subbm.getWidth()>0 && subbm.getHeight()>0)
+          {
+            h->Retain();
+            SWELL_internalLICEpaint(h,&subbm,-extra_xo-xp,-extra_yo-yp,forceref);
+            const bool interrupted = h->m_hashaddestroy || hwnd->m_hashaddestroy || h->m_parent != hwnd;
+            h->Release();
+            if (interrupted)
+            {
+              if (child_invalidated) hwnd->m_child_invalidated = true;
+              goto done;
+            }
+          }
+        }
       }
       h = h->m_next;
     }
   }
-  if (okToClearChild) hwnd->m_child_invalidated=false;
+  if (!okToClearChild) hwnd->m_child_invalidated=true;
+done:
+#ifdef _DEBUG
+  g_swell_in_paint--;
+#endif
+  return;
 }
 
 HBITMAP CreateBitmap(int width, int height, int numplanes, int bitsperpixel, unsigned char* bits)
 {
-  if (width < 1 || height < 1 || numplanes != 1 || bitsperpixel != 32 || !bits) return NULL;
+  if (WDL_NOT_NORMALLY(width < 1 || height < 1 || numplanes != 1 || bitsperpixel != 32 || !bits)) return NULL;
   LICE_MemBitmap *bm = new LICE_MemBitmap(width,height);
-  if (!bm->getBits()) { delete bm; return NULL; }
+  if (WDL_NOT_NORMALLY(!bm->getBits())) { delete bm; return NULL; }
   int y;
   LICE_pixel *wr = bm->getBits();
   for (y=0;y<height; y++)
@@ -1558,9 +1975,9 @@ HBITMAP CreateBitmap(int width, int height, int numplanes, int bitsperpixel, uns
   return icon;
 }
 
-HICON CreateIconIndirect(ICONINFO* iconinfo)
+HICON CreateIconIndirect(const ICONINFO* iconinfo)
 {
-  if (!iconinfo || !iconinfo->fIcon) return 0;  
+  if (WDL_NOT_NORMALLY(!iconinfo || !iconinfo->fIcon)) return 0;  
   HGDIOBJ__* i=iconinfo->hbmColor;
   if (!HGDIOBJ_VALID(i,TYPE_BITMAP) ) return 0;
 
@@ -1585,7 +2002,7 @@ HIMAGELIST ImageList_CreateEx()
 BOOL ImageList_Remove(HIMAGELIST list, int idx)
 {
   WDL_PtrList<HGDIOBJ__>* imglist=(WDL_PtrList<HGDIOBJ__>*)list;
-  if (imglist && idx < imglist->GetSize())
+  if (WDL_NORMALLY(imglist) && idx < imglist->GetSize())
   {
     if (idx < 0) 
     {
@@ -1611,7 +2028,7 @@ BOOL ImageList_Remove(HIMAGELIST list, int idx)
 
 void ImageList_Destroy(HIMAGELIST list)
 {
-  if (!list) return;
+  if (WDL_NOT_NORMALLY(!list)) return;
   WDL_PtrList<HGDIOBJ__> *p=(WDL_PtrList<HGDIOBJ__>*)list;
   ImageList_Remove(list,-1);
   delete p;
@@ -1619,7 +2036,7 @@ void ImageList_Destroy(HIMAGELIST list)
 
 int ImageList_ReplaceIcon(HIMAGELIST list, int offset, HICON image)
 {
-  if (!image || !list) return -1;
+  if (WDL_NOT_NORMALLY(!image || !list)) return -1;
   WDL_PtrList<HGDIOBJ__> *l=(WDL_PtrList<HGDIOBJ__> *)list;
 
   HGDIOBJ__ *imgsrc = (HGDIOBJ__*)image;
@@ -1652,7 +2069,7 @@ int ImageList_ReplaceIcon(HIMAGELIST list, int offset, HICON image)
 
 int ImageList_Add(HIMAGELIST list, HBITMAP image, HBITMAP mask)
 {
-  if (!image || !list) return -1;
+  if (WDL_NOT_NORMALLY(!image || !list)) return -1;
   WDL_PtrList<HGDIOBJ__> *l=(WDL_PtrList<HGDIOBJ__> *)list;
   
   HGDIOBJ__ *imgsrc = (HGDIOBJ__*)image;
@@ -1674,12 +2091,19 @@ int ImageList_Add(HIMAGELIST list, HBITMAP image, HBITMAP mask)
 
 int AddFontResourceEx(LPCTSTR str, DWORD fl, void *pdv)
 {
+#ifdef SWELL_FREETYPE
   if (str && *str)
   {
+#ifdef SWELL_FONTCONFIG
+    if (!s_fontconfig) s_fontconfig = FcInitLoadConfigAndFonts();
+    return s_fontconfig && FcConfigAppFontAddFile(s_fontconfig,(const FcChar8 *)str) != FcFalse;
+#else
     if (s_freetype_regfonts.FindSorted(str,sortByFilePart)>=0) return 0;
     s_freetype_regfonts.InsertSorted(strdup(str), sortByFilePart);
+#endif
     return 1;
   } 
+#endif
   return 0;
 }
 

@@ -30,3 +30,6 @@
 *.exe
 *.out
 *.app
+build/
+vecchia_versione_intel/
+*.o

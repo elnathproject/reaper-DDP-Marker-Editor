@@ -49,6 +49,10 @@ void swell_oswindow_update_text(HWND hwnd)
 
 }
 
+void swell_oswindow_maximize(HWND, bool wantmax)
+{
+}
+
 void swell_oswindow_focus(HWND hwnd)
 {
   if (!hwnd)
@@ -71,9 +75,17 @@ void SWELL_initargs(int *argc, char ***argv)
 {
 }
 
-void swell_oswindow_updatetoscreen(HWND hwnd, RECT *rect)
+#ifdef SWELL_LICE_GDI
+LICE_IBitmap *swell_oswindow_acquire_bitmap(LICE_IBitmap *bitmap, int x, int y, int w, int h)
 {
+  return new LICE_SubBitmap(bitmap, x, y, w, h);
 }
+
+void swell_oswindow_release_bitmap(HWND hwnd, LICE_IBitmap *bitmap, const RECT *dirty)
+{
+  delete bitmap;
+}
+#endif
 
 void swell_oswindow_manage(HWND hwnd, bool wantfocus)
 {
@@ -137,10 +149,13 @@ bool GetWindowRect(HWND hwnd, RECT *r)
   }
 
   r->left=r->top=0; 
+  hwnd->Retain();
   ClientToScreen(hwnd,(LPPOINT)r);
   r->right = r->left + hwnd->m_position.right - hwnd->m_position.left;
   r->bottom = r->top + hwnd->m_position.bottom - hwnd->m_position.top;
-  return true;
+  const bool destroyed = hwnd->m_hashaddestroy != 0;
+  hwnd->Release();
+  return !destroyed;
 }
 
 void swell_oswindow_begin_resize(SWELL_OSWINDOW wnd) { }
@@ -153,7 +168,11 @@ void UpdateWindow(HWND hwnd) { }
 static WDL_IntKeyedArray<HANDLE> m_clip_recs(GlobalFree);
 static WDL_PtrList<char> m_clip_curfmts;
 
-bool OpenClipboard(HWND hwndDlg) { return true; }
+bool OpenClipboard(HWND hwndDlg)
+{ 
+  RegisterClipboardFormat(NULL);
+  return true; 
+}
 
 void CloseClipboard() { }
 
@@ -189,6 +208,11 @@ void SetClipboardData(UINT type, HANDLE h)
 
 UINT RegisterClipboardFormat(const char *desc)
 {
+  if (!m_clip_curfmts.GetSize())
+  {
+    m_clip_curfmts.Add(strdup("SWELL__CF_TEXT"));
+    m_clip_curfmts.Add(strdup("SWELL__CF_HDROP"));
+  }
   if (!desc || !*desc) return 0;
   int x;
   const int n = m_clip_curfmts.GetSize();
@@ -217,7 +241,7 @@ DWORD GetMessagePos()
   return 0;
 }
 
-HWND SWELL_CreateXBridgeWindow(HWND viewpar, void **wref, RECT *r)
+HWND SWELL_CreateXBridgeWindow(HWND viewpar, void **wref, const RECT *r)
 {
   *wref = NULL;
   return NULL;
@@ -301,6 +325,10 @@ int SWELL_KeyToASCII(int wParam, int lParam, int *newflags)
   return 0;
 }
 
+int swell_is_app_inactive() { return 0; }
+
+void *SWELL_GetOSWindow(HWND hwnd, const char *type) { return NULL; }
+void *SWELL_GetOSEvent(const char *type) { return NULL; }
 
 #endif
 #endif

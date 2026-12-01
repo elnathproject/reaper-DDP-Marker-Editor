@@ -243,8 +243,8 @@ int WDL_SHM_Connection::Run()
 #include <sys/un.h>
 #include <sys/types.h>
 #include <sys/time.h>
-#include <sys/errno.h>
-#include <sys/fcntl.h>
+#include <errno.h>
+#include <fcntl.h>
 #ifndef __APPLE__
 #include <sys/file.h>
 #endif
@@ -278,7 +278,17 @@ WDL_SHM_Connection::WDL_SHM_Connection(bool whichChan, // first created must be 
   m_last_recvt=time(NULL)+3; // grace period
   m_next_keepalive = time(NULL)+1;
   
-  m_tempfn.Set("/tmp/WDL_SHM.");
+#ifdef __APPLE__
+  const char *pfn = getenv("TMPDIR");
+#else
+  const char *pfn = getenv("XDG_RUNTIME_DIR");
+#endif
+  if (pfn && *pfn) m_tempfn.Set(pfn);
+  m_tempfn.remove_trailing_dirchars();
+  if (!m_tempfn.GetLength())
+    m_tempfn.Set("/tmp");
+
+  m_tempfn.Append("/WDL_SHM.");
   m_tempfn.Append(uniquestring);
   m_tempfn.Append(".tmp");
   
@@ -305,7 +315,11 @@ WDL_SHM_Connection::WDL_SHM_Connection(bool whichChan, // first created must be 
     {
       m_lockfn.Set(m_tempfn.Get());
       m_lockfn.Append(".lock");
-      m_lockhandle = open(m_lockfn.Get(),O_RDWR|O_CREAT,0666);
+      m_lockhandle = open(m_lockfn.Get(),O_RDWR|O_CREAT
+#ifdef O_CLOEXEC
+          |O_CLOEXEC
+#endif
+          ,0666);
       if (m_lockhandle < 0) return; // error getting lockfile, fail
       if (flock(m_lockhandle,LOCK_NB|LOCK_EX) < 0)
       {
@@ -328,6 +342,9 @@ WDL_SHM_Connection::WDL_SHM_Connection(bool whichChan, // first created must be 
     int s = socket(AF_UNIX,SOCK_STREAM,0);
     if (s<0) return;
 
+#ifdef __APPLE__
+    { int __flags=1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &__flags, sizeof(__flags)); }
+#endif
     int bsz=m_sockbufsize;
     setsockopt(s,SOL_SOCKET,SO_SNDBUF,(char *)&bsz,sizeof(bsz));
     bsz=m_sockbufsize;
@@ -402,6 +419,9 @@ int WDL_SHM_Connection::Run()
       m_listen_socket=-1;
 
       fcntl(s, F_SETFL, fcntl(s,F_GETFL) | O_NONBLOCK); // nonblocking
+#ifdef __APPLE__
+      { int __flags=1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &__flags, sizeof(__flags)); }
+#endif
 
       int bsz=m_sockbufsize;
       setsockopt(s,SOL_SOCKET,SO_SNDBUF,(char *)&bsz,sizeof(bsz));
@@ -508,6 +528,9 @@ void WDL_SHM_Connection::acquireListener()
 
   int s = socket(AF_UNIX,SOCK_STREAM,0);
   if (s<0) return;
+#ifdef __APPLE__
+  { int __flags=1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &__flags, sizeof(__flags)); }
+#endif
   struct sockaddr_un *addr = (struct sockaddr_un *)m_sockaddr;
   if (bind(s,(struct sockaddr*)addr,SUN_LEN(addr)) < 0 || listen(s,1) < 0)
   {

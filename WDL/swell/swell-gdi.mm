@@ -29,6 +29,8 @@
 #import <CoreFoundation/CFDictionary.h>
 #import <objc/objc-runtime.h>
 #include "swell.h"
+#define SWELL_GetOSXVersion SWELL_GDI_GetOSXVersion
+#define SWELL_IMPLEMENT_GETOSXVERSION static
 #include "swell-internal.h"
 
 #include "../mutex.h"
@@ -43,25 +45,9 @@
 #include <OpenGL/gl.h>
 #endif
 
-// reimplement here so that swell-gdi isn't dependent on swell-misc, and vice-versa
-static int SWELL_GDI_GetOSXVersion()
-{
-  static SInt32 v;
-  if (!v)
-  {
-    if (NSAppKitVersionNumber >= 1266.0) 
-    {
-      v=0x10a0; // 10.10+ Gestalt(gsv) return 0x109x, so we bump this to 0x10a0
-    }
-    else 
-    {
-      SInt32 a = 0x1040;
-      Gestalt(gestaltSystemVersion,&a);
-      v=a;
-    }
-  }
-  return v;
-}
+#ifndef SWELL_NO_METAL
+void SWELL_Metal_FillRect(void *_tex, int x, int y, int w, int h, int color);
+#endif
 
 #ifdef __AVX__
 #include <immintrin.h>
@@ -75,12 +61,12 @@ CG_EXTERN void CGContextSetAllowsFontSmoothing(CGContextRef c, bool) AVAILABLE_M
 #ifndef SWELL_NO_CORETEXT
 static bool IsCoreTextSupported()
 {
-#if MAC_OS_X_VERSION_MIN_REQUIRED < MAC_OS_X_VERSION_10_5
+#ifdef SWELL_ATSUI_TEXT_SUPPORT
   return SWELL_GDI_GetOSXVersion() >= 0x1050 && CTFontCreateWithName && CTLineDraw && CTFramesetterCreateWithAttributedString && CTFramesetterCreateFrame && 
          CTFrameGetLines && CTLineGetTypographicBounds && CTLineCreateWithAttributedString && CTFontCopyPostScriptName
          ;
 #else
-  // targetting 10.5+, CT is always valid
+  // no ATSUI, targetting 10.5+, CT is always valid
   return true;
 #endif
 }
@@ -115,7 +101,11 @@ static NSString *CStringToNSString(const char *str)
 CGColorSpaceRef __GetBitmapColorSpace()
 {
   static CGColorSpaceRef cs;
-  if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+  if (!cs)
+  {
+    cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+  }
   return cs;
 }
 
@@ -158,29 +148,29 @@ static CGColorRef CreateColor(int col, float alpha=1.0f)
 
 #include "swell-gdi-internalpool.h"
 
-int SWELL_IsRetinaHWND(HWND hwnd)
-{
-  if (!hwnd || SWELL_GDI_GetOSXVersion() < 0x1070) return 0;
-
-  NSWindow *w=NULL;
-  if ([(id)hwnd isKindOfClass:[NSView class]]) w = [(NSView *)hwnd window];
-  else if ([(id)hwnd isKindOfClass:[NSWindow class]]) w = (NSWindow *)hwnd;
-
-  if (w)
-  {
-    NSRect r=NSMakeRect(0,0,1,1);
-    NSRect (*tmp)(id receiver, SEL operation, NSRect) = (NSRect (*)(id, SEL, NSRect))objc_msgSend_stret;
-    NSRect str = tmp(w,sel_getUid("convertRectToBacking:"),r);
-
-    if (str.size.width > 1.9) return 1;
-  }
-  return 0;
-}
+char g_swell_disable_retina;
+bool g_swell_force_retina;
 
 int SWELL_IsRetinaDC(HDC hdc)
 {
+  if (g_swell_disable_retina) return 0;
   HDC__ *src=(HDC__*)hdc;
-  if (!src || !HDC_VALID(src) || !src->ctx) return 0;
+  if (!src || !HDC_VALID(src)) return 0;
+  
+  if (g_swell_force_retina) return 1;
+  if (!src->ctx) 
+  {
+#ifndef SWELL_NO_METAL
+    if (src->metal_ctx)
+    {
+      SWELL_hwndChild *ctx = (SWELL_hwndChild*)src->metal_ctx;
+      if (ctx->m_metal_dc_dirty) return ctx->m_metal_retina ? 1 : 0;
+
+      return SWELL_IsRetinaHWND((HWND)src->metal_ctx);
+    }
+#endif
+    return 0;
+  }
   return CGContextConvertSizeToDeviceSpace((CGContextRef)src->ctx, CGSizeMake(1,1)).width > 1.9 ? 1 : 0;
 }
 
@@ -201,6 +191,15 @@ HDC SWELL_CreateGfxContext(void *c)
   return ctx;
 }
 
+#ifndef SWELL_NO_METAL
+HDC SWELL_CreateMetalDC(SWELL_hwndChild *tex)
+{
+  HDC__ *ctx=SWELL_GDP_CTX_NEW();
+  ctx->metal_ctx = tex;
+  return ctx;
+}
+#endif
+
 #define ALIGN_EXTRA 63
 static void *ALIGN_FBUF(void *inbuf)
 {
@@ -210,10 +209,13 @@ static void *ALIGN_FBUF(void *inbuf)
 
 HDC SWELL_CreateMemContext(HDC hdc, int w, int h)
 {
-  void *buf=calloc(w*4*h+ALIGN_EXTRA,1);
-  if (!buf) return 0;
+  // we always allocate an extra row, because StretchBlt() will sometimes pass
+  // rowspan*h to CGDataProviderCreateWithData() with an X offset (and smaller width),
+  // which confuses guard malloc (and is generally possibly unsafe)
+  void *buf=calloc(w*4*(h+1)+ALIGN_EXTRA,1); 
+  if (WDL_NOT_NORMALLY(!buf)) return 0;
   CGContextRef c=CGBitmapContextCreate(ALIGN_FBUF(buf),w,h,8,w*4, __GetBitmapColorSpace(), kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Host);
-  if (!c)
+  if (WDL_NOT_NORMALLY(!c))
   {
     free(buf);
     return 0;
@@ -265,6 +267,7 @@ HPEN CreatePenAlpha(int attr, int wid, int col, float alpha)
   pen->type=TYPE_PEN;
   pen->wid=wid<0?0:wid;
   pen->color=CreateColor(col,alpha);
+  pen->color_int = col;
   return pen;
 }
 HBRUSH  CreateSolidBrushAlpha(int col, float alpha)
@@ -272,12 +275,13 @@ HBRUSH  CreateSolidBrushAlpha(int col, float alpha)
   HGDIOBJ__ *brush=GDP_OBJECT_NEW();
   brush->type=TYPE_BRUSH;
   brush->color=CreateColor(col,alpha);
+  brush->color_int = col;
   brush->wid=0; 
   return brush;
 }
 
 
-HFONT CreateFontIndirect(LOGFONT *lf)
+HFONT CreateFontIndirect(const LOGFONT *lf)
 {
   return CreateFont(lf->lfHeight, lf->lfWidth,lf->lfEscapement, lf->lfOrientation, lf->lfWeight, lf->lfItalic, 
                     lf->lfUnderline, lf->lfStrikeOut, lf->lfCharSet, lf->lfOutPrecision,lf->lfClipPrecision, 
@@ -356,6 +360,17 @@ void SWELL_FillRect(HDC ctx, const RECT *r, HBRUSH br)
   HGDIOBJ__ *b=(HGDIOBJ__*) br;
   if (!HDC_VALID(c) || !HGDIOBJ_VALID(b,TYPE_BRUSH) || b == (HGDIOBJ__*)TYPE_BRUSH || b->type != TYPE_BRUSH) return;
 
+#ifndef SWELL_NO_METAL
+  if (c->metal_ctx)
+  {
+    if (b->wid>=0)
+      SWELL_Metal_FillRect(c->metal_ctx, r->left, r->top, r->right-r->left,r->bottom-r->top, b->color_int);
+    return;
+  }
+#endif
+
+  if (!c->ctx) return;
+
   if (b->wid<0) return;
   
   CGRect rect=CGRectMake(r->left,r->top,r->right-r->left,r->bottom-r->top);
@@ -388,6 +403,7 @@ void Ellipse(HDC ctx, int l, int t, int r, int b)
 {
   HDC__ *c=(HDC__ *)ctx;
   if (!HDC_VALID(c)) return;
+  if (!c->ctx) return;
   
   CGRect rect=CGRectMake(l,t,r-l,b-t);
   
@@ -407,6 +423,25 @@ void Rectangle(HDC ctx, int l, int t, int r, int b)
 {
   HDC__ *c=(HDC__ *)ctx;
   if (!HDC_VALID(c)) return;
+#ifndef SWELL_NO_METAL
+  if (c->metal_ctx)
+  {
+    if (HGDIOBJ_VALID(c->curbrush,TYPE_BRUSH) && c->curbrush->wid >= 0)
+    {
+      SWELL_Metal_FillRect(c->metal_ctx, l,t,r-l,b-t, c->curbrush->color_int);
+    }
+    if (HGDIOBJ_VALID(c->curpen,TYPE_PEN) && c->curpen->wid >= 0)
+    {
+      const int wid = wdl_max(1,c->curpen->wid);
+      SWELL_Metal_FillRect(c->metal_ctx, l,t,r-l,wid, c->curpen->color_int);
+      SWELL_Metal_FillRect(c->metal_ctx, l,b-wid,r-l,wid, c->curpen->color_int);
+      SWELL_Metal_FillRect(c->metal_ctx, l,t+wid,wid,b-t-wid*2, c->curpen->color_int);
+      SWELL_Metal_FillRect(c->metal_ctx, r-wid,t+wid,wid,b-t-wid*2, c->curpen->color_int);
+    }
+    return;
+  }
+#endif
+  if (!c->ctx) return;
   
   CGRect rect=CGRectMake(l,t,r-l,b-t);
   
@@ -442,6 +477,7 @@ HGDIOBJ GetStockObject(int wh)
       return p;
     }
   }
+  WDL_ASSERT(false);
   return 0;
 }
 
@@ -449,6 +485,7 @@ void Polygon(HDC ctx, POINT *pts, int npts)
 {
   HDC__ *c=(HDC__ *)ctx;
   if (!HDC_VALID(c)) return;
+  if (!c->ctx) return;
   if (((!HGDIOBJ_VALID(c->curbrush,TYPE_BRUSH)||c->curbrush->wid<0) && (!HGDIOBJ_VALID(c->curpen,TYPE_PEN)||c->curpen->wid<0)) || npts<2) return;
 
   CGContextBeginPath(c->ctx);
@@ -487,6 +524,7 @@ void PolyBezierTo(HDC ctx, POINT *pts, int np)
 {
   HDC__ *c=(HDC__ *)ctx;
   if (!HDC_VALID(c)||!HGDIOBJ_VALID(c->curpen,TYPE_PEN)||c->curpen->wid<0||np<3) return;
+  if (!c->ctx) return;
   
   CGContextSetLineWidth(c->ctx,(float)wdl_max(c->curpen->wid,1));
   CGContextSetStrokeColorWithColor(c->ctx,c->curpen->color);
@@ -512,6 +550,25 @@ void SWELL_LineTo(HDC ctx, int x, int y)
 {
   HDC__ *c=(HDC__ *)ctx;
   if (!HDC_VALID(c)||!HGDIOBJ_VALID(c->curpen,TYPE_PEN)||c->curpen->wid<0) return;
+#ifndef SWELL_NO_METAL
+  if (c->metal_ctx)
+  {
+    if (x == c->lastpos_x)
+    {
+      const int my=wdl_min(y,c->lastpos_y);
+      SWELL_Metal_FillRect(c->metal_ctx, x, my, 1, wdl_max(y,c->lastpos_y)-my+1, c->curpen->color_int);
+    }
+    else if (y == c->lastpos_y)
+    {
+      const int mx = wdl_min(x,c->lastpos_x);
+      SWELL_Metal_FillRect(c->metal_ctx, mx, y, wdl_max(x,c->lastpos_x)-mx+1,1, c->curpen->color_int);
+    }
+    c->lastpos_x = x;
+    c->lastpos_y = y;
+    return;
+  }
+#endif
+  if (!c->ctx) return;
 
   float w = (float)wdl_max(c->curpen->wid,1);
   CGContextSetLineWidth(c->ctx,w);
@@ -527,10 +584,11 @@ void SWELL_LineTo(HDC ctx, int x, int y)
   CGContextStrokePath(c->ctx);
 }
 
-void PolyPolyline(HDC ctx, POINT *pts, DWORD *cnts, int nseg)
+void PolyPolyline(HDC ctx, const POINT *pts, const DWORD *cnts, int nseg)
 {
   HDC__ *c=(HDC__ *)ctx;
   if (!HDC_VALID(c)||!HGDIOBJ_VALID(c->curpen,TYPE_PEN)||c->curpen->wid<0||nseg<1) return;
+  if (!c->ctx) return;
 
   float w = (float)wdl_max(c->curpen->wid,1);
   CGContextSetLineWidth(c->ctx,w);
@@ -567,6 +625,15 @@ void SWELL_SetPixel(HDC ctx, int x, int y, int c)
 {
   HDC__ *ct=(HDC__ *)ctx;
   if (!HDC_VALID(ct)) return;
+#ifndef SWELL_NO_METAL
+  if (ct->metal_ctx)
+  {
+    SWELL_Metal_FillRect(ct->metal_ctx, x, y, 1, 1,c);
+    return;
+  }
+#endif
+
+  if (!ct->ctx) return;
   CGContextBeginPath(ct->ctx);
   CGContextMoveToPoint(ct->ctx,(float)x-0.5,(float)y-0.5);
   CGContextAddLineToPoint(ct->ctx,(float)x+0.5,(float)y+0.5);
@@ -625,12 +692,70 @@ static NSString *SWELL_GetCachedFontName(const char *nm)
   return ret ? ret : @"";
 }
 
+#ifndef SWELL_NO_CORETEXT
+// CTFontGetLeading(), CTFontGetAscent(), CTFontGetDescent() et al are all full of lies.
+// returns internal leading
+// font can be NSFont* or CTFontRef
+double SWELL_GetCTFontRealMetrics(const void *ptrfont, double pointSize, float *ascentOut, float *descentOut)
+{
+  CTFontRef font = (CTFontRef)ptrfont;
+  const unsigned int unitsPerEm = CTFontGetUnitsPerEm(font);
+  if (WDL_NORMALLY(unitsPerEm > 0))
+  {
+    const double scale = pointSize / unitsPerEm;
+
+    CFDataRef os2 = CTFontCopyTable(font, kCTFontTableOS2, kCTFontTableOptionNoOptions);
+    if (os2)
+    {
+      double leading = 0.0;
+      if (CFDataGetLength(os2) >= 78)
+      {
+        const unsigned char *b = CFDataGetBytePtr(os2);
+        const uint16_t winAscent  = (uint16_t)((b[74] << 8) | b[75]);
+        const uint16_t winDescent = (uint16_t)((b[76] << 8) | b[77]);
+        if (ascentOut) *ascentOut = winAscent * scale;
+        if (descentOut) *descentOut = winDescent * scale;
+        leading = (double)winAscent + (double)winDescent - (double)unitsPerEm;
+      }
+      CFRelease(os2);
+      if (leading > 0.0) return leading * scale;
+    }
+
+    CFDataRef hhea = CTFontCopyTable(font, kCTFontTableHhea, kCTFontTableOptionNoOptions);
+    if (hhea)
+    {
+      // have not tested this path
+      double leading = 0.0;
+      if (CFDataGetLength(hhea) >= 8)
+      {
+        const unsigned char *b = CFDataGetBytePtr(hhea);
+        const int16_t asc  = (int16_t)((b[4] << 8) | b[5]);
+        const int16_t desc = (int16_t)((b[6] << 8) | b[7]); // negative coordinate
+        if (ascentOut) *ascentOut = asc * scale;
+        if (descentOut) *descentOut = -desc * scale;
+        leading = (double)asc - (double)desc;
+      }
+      CFRelease(hhea);
+      if (leading > 0.0) return leading * scale;
+    }
+  }
+
+  if (ascentOut) *ascentOut = CTFontGetAscent(font);
+  if (descentOut) *descentOut = CTFontGetDescent(font);
+
+  return 0.0;
+}
+#endif
+
 HFONT CreateFont(int lfHeight, int lfWidth, int lfEscapement, int lfOrientation, int lfWeight, char lfItalic, 
                  char lfUnderline, char lfStrikeOut, char lfCharSet, char lfOutPrecision, char lfClipPrecision, 
                  char lfQuality, char lfPitchAndFamily, const char *lfFaceName)
 {
   HGDIOBJ__ *font=GDP_OBJECT_NEW();
   font->type=TYPE_FONT;
+  font->ct_realInternalLeading = font->ct_realAscender = font->ct_realDescender = 0.0;
+  if (lfHeight >= -1 && lfHeight <= 1) lfHeight = -11;
+
   float fontwid=lfHeight;
   
   if (!fontwid) fontwid=lfWidth;
@@ -648,10 +773,27 @@ HFONT CreateFont(int lfHeight, int lfWidth, int lfEscapement, int lfOrientation,
     if (lfWeight >= FW_BOLD) strcat(buf," Bold");
     if (lfItalic) strcat(buf," Italic");
 
-    font->ct_FontRef = (void*)CTFontCreateWithName((CFStringRef)SWELL_GetCachedFontName(buf),fontwid,NULL);
-    if (!font->ct_FontRef) font->ct_FontRef = (void*)[[NSFont labelFontOfSize:fontwid] retain]; 
+    CFStringRef fname = (CFStringRef)SWELL_GetCachedFontName(buf);
+    if (lfHeight > 0)
+    {
+      // we need to reduce the point size to make the combined (and legitimate) ascender+descender fit
+      CTFontRef temp = CTFontCreateWithName(fname,fontwid,NULL);
+      if (temp)
+      {
+        float asc,desc;
+        SWELL_GetCTFontRealMetrics(temp,fontwid,&asc,&desc);
+        fontwid *= fontwid / (asc+desc);
+        CFRelease(temp);
+      }
+    }
 
-    // might want to make this conditional (i.e. only return font if created successfully), but I think we'd rather fallback to a system font than use ATSUI
+    CTFontRef newf = CTFontCreateWithName(fname,fontwid,NULL);
+    if (!newf) newf = (CTFontRef)[[NSFont labelFontOfSize:fontwid] retain];
+
+    font->ct_FontRef = (void*)newf;
+    if (newf)
+      font->ct_realInternalLeading = (float) SWELL_GetCTFontRealMetrics(newf, fontwid, &font->ct_realAscender, &font->ct_realDescender);
+
     return font;
   }
 #endif
@@ -701,7 +843,7 @@ HFONT CreateFont(int lfHeight, int lfWidth, int lfEscapement, int lfOrientation,
 int GetTextFace(HDC ctx, int nCount, LPTSTR lpFaceName)
 {
   HDC__ *ct=(HDC__*)ctx;
-  if (!HDC_VALID(ct) || !nCount || !lpFaceName) return 0;
+  if (!HDC_VALID(ct) || WDL_NOT_NORMALLY(!nCount || !lpFaceName)) return 0;
   
 #ifndef SWELL_NO_CORETEXT
   CTFontRef fr=NULL;
@@ -734,7 +876,7 @@ BOOL GetTextMetrics(HDC ctx, TEXTMETRIC *tm)
     tm->tmHeight=16;
     tm->tmAveCharWidth = 10;
   }
-  if (!HDC_VALID(ct)||!tm) return 0;
+  if (!HDC_VALID(ct)||WDL_NOT_NORMALLY(!tm)) return 0;
 
   bool curfont_valid=HGDIOBJ_VALID(ct->curfont,TYPE_FONT);
 
@@ -773,14 +915,14 @@ BOOL GetTextMetrics(HDC ctx, TEXTMETRIC *tm)
 
   if (fr)
   {
-    tm->tmInternalLeading = CTFontGetLeading(fr);
-    tm->tmAscent = CTFontGetAscent(fr);
-    tm->tmDescent = CTFontGetDescent(fr);
-    tm->tmHeight = (tm->tmInternalLeading + tm->tmAscent + tm->tmDescent);
+    double asc = curfont_valid ? ct->curfont->ct_realAscender : CTFontGetAscent(fr);
+    double desc = curfont_valid ? ct->curfont->ct_realDescender : CTFontGetDescent(fr);
+    tm->tmAscent = (int)floor(asc);
+    tm->tmHeight = (int)floor(asc+desc+0.5);
+    tm->tmDescent = tm->tmHeight - tm->tmAscent;
+    tm->tmInternalLeading = curfont_valid ? (int) floor(ct->curfont->ct_realInternalLeading) : 0;
     tm->tmAveCharWidth = tm->tmHeight*2/3; // todo
 
-    if (tm->tmHeight)  tm->tmHeight++;
-    
     return 1;
   }
 #endif
@@ -888,6 +1030,7 @@ static int DrawTextATSUI(HDC ctx, CFStringRef strin, RECT *r, int align, bool *e
     
   if (fabs(font->font_rotation)<45.0)
   {
+    // this does not handle multiline text correctly, meh ATSUI is so old live with it
     if (align & DT_RIGHT) l = r->right-w;
     else if (align & DT_CENTER) l = (r->right+r->left)/2 - w/2;      
   }
@@ -923,8 +1066,14 @@ static int DrawTextATSUI(HDC ctx, CFStringRef strin, RECT *r, int align, bool *e
 
 int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
 {
+  WDL_ASSERT((align & DT_SINGLELINE) || !(align & (DT_VCENTER | DT_BOTTOM)));
+  // if DT_CALCRECT and DT_WORDBREAK, rect must be provided
+  WDL_ASSERT((align&(DT_CALCRECT|DT_WORDBREAK)) != (DT_CALCRECT|DT_WORDBREAK) ||
+    (r && r->right > r->left && r->bottom > r->top));
+
   HDC__ *ct=(HDC__ *)ctx;
   if (!HDC_VALID(ct)) return 0;
+  if (!(align & DT_CALCRECT) && !ct->ctx) return 0;
   
   bool has_ml=false;
   char tmp[4096];
@@ -965,7 +1114,7 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
   
 #ifndef SWELL_NO_CORETEXT
   CTFontRef fr = curfont_valid ? (CTFontRef)ct->curfont->ct_FontRef : NULL;
-  if (!fr)  fr=GetCoreTextDefaultFont();
+  if (!fr) fr=GetCoreTextDefaultFont();
   if (fr)
   {
     // Initialize string, font, and context
@@ -1012,7 +1161,13 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
           {
             CGFloat desc=0,lead=0;
             int w = (int) floor(CTLineGetTypographicBounds(l,&asc,&desc,&lead)+0.5);
-            int h =(int) floor(asc+desc+lead+1.5);
+            if (curfont_valid)
+            {
+              asc = floor(ct->curfont->ct_realAscender);
+              desc = ct->curfont->ct_realDescender + ct->curfont->ct_realAscender - asc;
+              lead = 0.0;
+            }
+            int h =(int) floor(asc+desc+lead+0.5);
             line_h+=h;
             if (line_w < w) line_w=w;
           }
@@ -1027,10 +1182,15 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
       {
         CGFloat desc=0,lead=0;
         line_w = (int) floor(CTLineGetTypographicBounds(line,&asc,&desc,&lead)+0.5);
-        line_h =(int) floor(asc+desc+lead+1.5);
+        if (curfont_valid)
+        {
+          asc = floor(ct->curfont->ct_realAscender);
+          desc = ct->curfont->ct_realDescender + ct->curfont->ct_realAscender - asc;
+          lead = 0.0;
+        }
+        line_h =(int) floor(asc+desc+lead+.5);
       }
     }
-    if (line_h) line_h++;
 
     CFRelease(attrString);
     
@@ -1044,8 +1204,11 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
     }
 
     float xo=r->left,yo=r->top;
-    if (align & DT_RIGHT) xo += (r->right-r->left) - line_w;
-    else if (align & DT_CENTER) xo += (r->right-r->left)/2 - line_w/2;
+    if (align & DT_SINGLELINE)
+    {
+      if (align & DT_RIGHT) xo += (r->right-r->left) - line_w;
+      else if (align & DT_CENTER) xo += (r->right-r->left)/2 - line_w/2;
+    }
 
     if (align & DT_BOTTOM) yo += (r->bottom-r->top) - line_h;
     else if (align & DT_VCENTER) yo += (r->bottom-r->top)/2 - line_h/2;
@@ -1090,12 +1253,19 @@ int DrawText(HDC ctx, const char *buf, int buflen, RECT *r, int align)
           asc=0.0;
           float lw=CTLineGetTypographicBounds(l,&asc,&desc,&lead);
 
+          float xou = xo;
+          if (!(align&DT_SINGLELINE))
+          {
+            if (align & DT_RIGHT) xou += (r->right-r->left) - lw;
+            else if (align & DT_CENTER) xou += (r->right-r->left)/2 - lw/2;
+          }
+
           if (bgc)
           {
             CGContextSetFillColorWithColor(ct->ctx, bgc);
-            CGContextFillRect(ct->ctx, CGRectMake(xo,yo,lw,asc+desc+lead));
+            CGContextFillRect(ct->ctx, CGRectMake(xou,yo,lw,asc+desc+lead));
           }
-          CGContextSetTextPosition(ct->ctx, xo, yo + asc);
+          CGContextSetTextPosition(ct->ctx, xou, yo + asc);
           CTLineDraw(l,ct->ctx);
           
           yo += floor(asc+desc+lead+0.5);          
@@ -1135,6 +1305,48 @@ int GetGlyphIndicesW(HDC ctx, wchar_t *buf, int len, unsigned short *indices, in
 }
 
 
+NSFont *SWELL_GetNSFont(HGDIOBJ__ *obj)
+{
+  if (HGDIOBJ_VALID(obj,TYPE_FONT))
+  {
+    if (obj->ct_FontRef) return (NSFont *)obj->ct_FontRef;
+#ifdef SWELL_ATSUI_TEXT_SUPPORT
+    else if (obj->atsui_font_style)
+    {
+      ATSUFontID fontid = kATSUInvalidFontID;
+      Fixed fsize = 0;
+      Boolean isbold = NO;
+      Boolean isital = NO;
+      Boolean isunder = NO;
+      if (ATSUGetAttribute(obj->atsui_font_style, kATSUFontTag, sizeof(ATSUFontID), &fontid, 0) == noErr &&
+          ATSUGetAttribute(obj->atsui_font_style, kATSUSizeTag, sizeof(Fixed), &fsize, 0) == noErr && fsize &&
+          ATSUGetAttribute(obj->atsui_font_style, kATSUQDBoldfaceTag, sizeof(Boolean), &isbold, 0) == noErr &&
+          ATSUGetAttribute(obj->atsui_font_style, kATSUQDItalicTag, sizeof(Boolean), &isital, 0) == noErr &&
+          ATSUGetAttribute(obj->atsui_font_style, kATSUQDUnderlineTag, sizeof(Boolean), &isunder, 0) == noErr)
+      {
+        char name[255];
+        name[0]=0;
+        ByteCount namelen=0;
+        if (ATSUFindFontName(fontid, kFontFullName, (FontPlatformCode)kFontNoPlatform, kFontNoScriptCode, kFontNoLanguageCode, sizeof(name), name, &namelen, 0) == noErr && name[0] && namelen)
+        {
+          namelen /= 2;
+          int i;
+          for (i = 0; i < namelen; ++i) name[i] = name[2*i];
+          name[namelen]=0;
+
+          // todo bold/ital/underline
+          NSString* str = (NSString*)SWELL_CStringToCFString(name);
+          CGFloat sz = Fix2Long(fsize);
+          NSFont* font = [NSFont fontWithName:str size:sz];
+          [str release];
+          return font;
+        }
+      }
+    }
+#endif
+  }
+  return NULL;
+}
 
 
 void SetBkColor(HDC ctx, int col)
@@ -1170,9 +1382,9 @@ void SetTextColor(HDC ctx, int col)
 }
 
 
-HICON CreateIconIndirect(ICONINFO* iconinfo)
+HICON CreateIconIndirect(const ICONINFO* iconinfo)
 {
-  if (!iconinfo || !iconinfo->fIcon) return 0;  
+  if (WDL_NOT_NORMALLY(!iconinfo || !iconinfo->fIcon)) return 0;  
   HGDIOBJ__* i=iconinfo->hbmColor;
   if (!HGDIOBJ_VALID(i,TYPE_BITMAP) || !i->bitmapptr) return 0;
   NSImage* img=i->bitmapptr;
@@ -1222,7 +1434,14 @@ HICON LoadNamedImage(const char *name, bool alphaFromMask)
       // on yosemite, calling [img TIFFRepresentation] seems to change img somehow for some images, ouch.
       // in this case, we should always replace img with newImage (set rcnt=1), but in general
       // maybe we shoulnt use alphaFromMask anyhow
-      NSImage *newImage=[[NSImage alloc] initWithData:[img TIFFRepresentation]];
+      NSData *data = [img TIFFRepresentation];
+      if (!data)
+      {
+        SWELL_DeleteGfxContext(hdc);
+        goto return_img;
+      }
+
+      NSImage *newImage=[[NSImage alloc] initWithData:data];
       [newImage setFlipped:YES];
 
       const int *fb = (const int *)SWELL_GetCtxFrameBuffer(hdc);
@@ -1255,6 +1474,7 @@ HICON LoadNamedImage(const char *name, bool alphaFromMask)
     }
   }
   
+return_img:
   HGDIOBJ__ *i=GDP_OBJECT_NEW();
   i->type=TYPE_BITMAP;
   i->wid=1;
@@ -1267,6 +1487,7 @@ void DrawImageInRect(HDC ctx, HICON img, const RECT *r)
   HGDIOBJ__ *i = (HGDIOBJ__ *)img;
   HDC__ *ct=(HDC__*)ctx;
   if (!HDC_VALID(ct) || !HGDIOBJ_VALID(i,TYPE_BITMAP) || !i->bitmapptr) return;
+  if (WDL_NOT_NORMALLY(!ct->ctx)) return;
   //CGContextDrawImage(ct->ctx,CGRectMake(r->left,r->top,r->right-r->left,r->bottom-r->top),(CGImage*)i->bitmapptr);
   // probably a better way since this ignores the ctx
   [NSGraphicsContext saveGraphicsState];
@@ -1285,14 +1506,22 @@ void DrawImageInRect(HDC ctx, HICON img, const RECT *r)
 BOOL GetObject(HICON icon, int bmsz, void *_bm)
 {
   memset(_bm,0,bmsz);
-  if (bmsz != sizeof(BITMAP)) return false;
+  if (WDL_NOT_NORMALLY(bmsz < 2*(int)sizeof(LONG))) return false;
   BITMAP *bm=(BITMAP *)_bm;
   HGDIOBJ__ *i = (HGDIOBJ__ *)icon;
   if (!HGDIOBJ_VALID(i,TYPE_BITMAP)) return false;
   NSImage *img = i->bitmapptr;
-  if (!img) return false;
+  if (WDL_NOT_NORMALLY(!img)) return false;
   bm->bmWidth = (int) ([img size].width+0.5);
   bm->bmHeight = (int) ([img size].height+0.5);
+  if (bmsz >= (int)sizeof(BITMAP))
+  {
+    bm->bmWidthBytes = bm->bmWidth * 4;
+    bm->bmPlanes = 1;
+    bm->bmBitsPixel = 32;
+    bm->bmBits = NULL;
+  }
+
   return true;
 }
 
@@ -1304,41 +1533,20 @@ void *GetNSImageFromHICON(HICON ico)
   return i->bitmapptr;
 }
 
-#if 0
-static int ColorFromNSColor(NSColor *color, int valifnul)
-{
-  if (!color) return valifnul;
-  float r,g,b;
-  NSColor *color2=[color colorUsingColorSpaceName:NSCalibratedRGBColorSpace];
-  if (!color2) 
-  {
-    NSLog(@"error converting colorspace from: %@\n",[color colorSpaceName]);
-    return valifnul;
-  }
-  
-  [color2 getRed:&r green:&g blue:&b alpha:NULL];
-  return RGB((int)(r*255.0),(int)(g*255.0),(int)(b*255.0));
-}
-#else
-#define ColorFromNSColor(a,b) (b)
-#endif
 int GetSysColor(int idx)
 {
- // NSColors that seem to be valid: textBackgroundColor, selectedTextBackgroundColor, textColor, selectedTextColor
-  
   switch (idx)
   {
-    case COLOR_WINDOW: return ColorFromNSColor([NSColor controlColor],RGB(192,192,192));
-    case COLOR_3DFACE: 
-    case COLOR_BTNFACE: return ColorFromNSColor([NSColor controlColor],RGB(192,192,192));
-    case COLOR_SCROLLBAR: return ColorFromNSColor([NSColor controlColor],RGB(32,32,32));
-    case COLOR_3DSHADOW: return ColorFromNSColor([NSColor selectedTextBackgroundColor],RGB(96,96,96));
-    case COLOR_3DHILIGHT: return ColorFromNSColor([NSColor selectedTextBackgroundColor],RGB(224,224,224));
-    case COLOR_BTNTEXT: return ColorFromNSColor([NSColor selectedTextBackgroundColor],RGB(0,0,0));
-    case COLOR_3DDKSHADOW: return (ColorFromNSColor([NSColor selectedTextBackgroundColor],RGB(96,96,96))>>1)&0x7f7f7f;
+    case COLOR_WINDOW:
+    case COLOR_BTNFACE:
+    case COLOR_3DFACE: return SWELL_osx_is_dark_mode(0) ? RGB(37,37,37) : RGB(232,232,232);
+    case COLOR_BTNTEXT: return SWELL_osx_is_dark_mode(0) ? RGB(255,255,255) : RGB(0,0,0);
+    case COLOR_SCROLLBAR: return RGB(32,32,32);
+    case COLOR_3DSHADOW: return RGB(96,96,96);
+    case COLOR_3DHILIGHT: return RGB(224,224,224);
+    case COLOR_3DDKSHADOW: return RGB(48,48,48);
     case COLOR_INFOBK: return RGB(255,240,200);
     case COLOR_INFOTEXT: return RGB(0,0,0);
-      
   }
   return 0;
 }
@@ -1351,12 +1559,9 @@ void BitBlt(HDC hdcOut, int x, int y, int w, int h, HDC hdcIn, int xin, int yin,
 
 void StretchBlt(HDC hdcOut, int x, int y, int destw, int desth, HDC hdcIn, int xin, int yin, int w, int h, int mode)
 {
-  if (!hdcOut || !hdcIn||w<1||h<1) return;
   HDC__ *src=(HDC__*)hdcIn;
   HDC__ *dest=(HDC__*)hdcOut;
-  if (!HDC_VALID(src) || !HDC_VALID(dest) || !src->ownedData || !src->ctx || !dest->ctx) return;
-
-  if (w<1||h<1) return;
+  if (w<1 || h<1 || !HDC_VALID(src) || !HDC_VALID(dest) || !src->ownedData || !src->ctx) return;
   
   const int sw = (int)CGBitmapContextGetWidth(src->ctx);
   const int sh = (int)CGBitmapContextGetHeight(src->ctx);
@@ -1386,15 +1591,74 @@ void StretchBlt(HDC hdcOut, int x, int y, int destw, int desth, HDC hdcIn, int x
   
   if (desth == preclip_h) desth=h;
   else if (h != preclip_h) desth = (h*desth)/preclip_h;
+
+  if (destw < 1 || desth < 1) return;
   
-  const bool use_alphachannel = mode == SRCCOPY_USEALPHACHAN;
-  
-  CGContextRef output = (CGContextRef)dest->ctx;
-  CGRect outputr = CGRectMake(x,-desth-y,destw,desth);
-  
+  const bool use_alphachannel = mode == (int)SRCCOPY_USEALPHACHAN;
+
   unsigned char *p = (unsigned char *)ALIGN_FBUF(src->ownedData);
   p += (xin + sw*yin)*4;
 
+#ifndef SWELL_NO_METAL
+
+  if (dest->metal_ctx)
+  {
+    void SWELL_Metal_Blit(void *tex, const unsigned int *buf, int x, int y, int w, int h, int span, bool retina_hint, bool use_alpha);
+
+    const unsigned int *ptr = (const unsigned int *)p;
+    if (w == destw && h == desth)
+      SWELL_Metal_Blit(hdcOut->metal_ctx,ptr,x,y,w,h,sw,false, use_alphachannel);
+    else if (w == destw*2 && h == desth*2)
+      SWELL_Metal_Blit(hdcOut->metal_ctx,ptr,x*2,y*2,w,h,sw,true, use_alphachannel);
+    else
+    {
+      // Using StretchBlt() to size contents isn't ideal (in Metal mode or in win32), but if the caller insists
+      const bool retina = w >= destw*2 && h >= desth*2 && SWELL_IsRetinaDC(hdcOut);
+      if (retina)
+      {
+        destw *= 2;
+        desth *= 2;
+        x*=2;
+        y*=2;
+      }
+
+      // resize a copy of image to destw/desth/destsw/destptr
+      static WDL_TypedBuf<unsigned int> tmp;
+      const int destspan = (destw+3)&~3;
+      const unsigned int dx = (w * 65536) / destw, dy = (h * 65536) / desth;
+      unsigned int *destptr = tmp.ResizeOK(destspan*desth, false);
+      if (WDL_NOT_NORMALLY(!destptr)) return;
+
+      unsigned int *wr = destptr;
+      for (int i=0;i<desth; i ++)
+      {
+        unsigned int yp = ((unsigned int)i * dy)>>16;
+        if (WDL_NOT_NORMALLY(yp >= (unsigned int)h)) break;
+        const unsigned int *rd = ptr + yp*sw;
+        int xpos = 0;
+        for (int j=0;j<destw; j ++)
+        {
+          const unsigned int xp = (xpos>>16);
+          if (WDL_NOT_NORMALLY(xp >= (unsigned int)w)) break;
+          wr[j] = rd[xp];
+          xpos += dx;
+        }
+        wr += destspan;
+      }
+
+      SWELL_Metal_Blit(hdcOut->metal_ctx,destptr,x,y, destw, desth, destspan, retina, use_alphachannel);
+    }
+
+    return;
+  }
+
+#endif
+
+  if (!dest->ctx) return;
+
+  CGContextRef output = (CGContextRef)dest->ctx;
+  CGRect outputr = CGRectMake(x,-desth-y,destw,desth);
+  
   
 #ifdef SWELL_SUPPORT_OPENGL_BLIT
   if (dest->GLgfxctx)
@@ -1490,6 +1754,7 @@ void *SWELL_GetCtxFrameBuffer(HDC ctx)
 
 HDC GetDC(HWND h)
 {
+  WDL_ASSERT(h);
   if (h && [(id)h isKindOfClass:[NSWindow class]])
   {
     if ([(id)h respondsToSelector:@selector(getSwellPaintInfo:)]) 
@@ -1517,6 +1782,16 @@ HDC GetDC(HWND h)
         return ps.hdc;
       }
     }
+
+#ifndef SWELL_NO_METAL
+    if ([(id)h isKindOfClass:[SWELL_hwndChild class]] && [(SWELL_hwndChild *)h swellWantsMetal])
+    {
+      SWELL_hwndChild *wnd = (SWELL_hwndChild*)h;
+
+      wnd->m_metal_dc_dirty = 2;
+      return SWELL_CreateMetalDC(wnd);
+    }
+#endif
     
     if ([(NSView*)h lockFocusIfCanDraw])
     {
@@ -1539,6 +1814,7 @@ HDC GetDC(HWND h)
 
 HDC GetWindowDC(HWND h)
 {
+  WDL_ASSERT(h);
   HDC ret=GetDC(h);
   if (ret)
   {
@@ -1559,6 +1835,7 @@ HDC GetWindowDC(HWND h)
 
 void ReleaseDC(HWND h, HDC hdc)
 {
+  WDL_ASSERT(h);
   if (hdc)
   {
     if ((hdc)->ctx) CGContextRestoreGState((hdc)->ctx);
@@ -1592,18 +1869,55 @@ void ReleaseDC(HWND h, HDC hdc)
   if (hdc) SWELL_DeleteGfxContext(hdc);
   if (isView && hdc)
   {
-    [(NSView *)h unlockFocus];
-//    if ([(NSView *)h window]) [[(NSView *)h window] flushWindow];
+#ifndef SWELL_NO_METAL
+    if ([(id)h isKindOfClass:[SWELL_hwndChild class]] && [(SWELL_hwndChild *)h swellWantsMetal])
+    {
+      SWELL_hwndChild *wnd = (SWELL_hwndChild*)h;
+      if (wnd->m_metal_dc_dirty == 1)
+      {
+        if (WDL_NOT_NORMALLY(wnd->m_use_metal == 1))
+        {
+          NSLog(@"swell-cocoa: metal(1) surface %p had write in GetDC()/ReleaseDC(), this is unsupported, use a metal(2) surface\n",wnd);
+        }
+        swell_addMetalDirty(wnd,NULL,true);
+      }
+    }
+    else
+#endif
+      [(NSView *)h unlockFocus];
   }
 }
 
 void SWELL_FillDialogBackground(HDC hdc, const RECT *r, int level)
 {
   CGContextRef ctx=(CGContextRef)SWELL_GetCtxGC(hdc);
-  if (ctx)
+  if (WDL_NORMALLY(ctx))
   {
-  // level 0 for now = this
-    HIThemeSetFill(kThemeBrushDialogBackgroundActive,NULL,ctx,kHIThemeOrientationNormal);
+    bool ok = false;
+    if (SWELL_osx_is_dark_mode(1))
+    {
+      CGColorRef col = CreateColor(GetSysColor(COLOR_3DFACE));
+      if (col)
+      {
+        CGContextSetFillColorWithColor(ctx, col);
+        CGColorRelease(col);
+        ok = true;
+      }
+    }
+    else if (SWELL_GDI_GetOSXVersion()>=0x10d0)
+    {
+      NSColor *c = [NSColor windowBackgroundColor];
+      if ([c respondsToSelector:@selector(CGColor)])
+      {
+        void *(*send_msg)(id, SEL) = (void *(*)(id, SEL))objc_msgSend;
+        CGContextSetFillColorWithColor(ctx, (CGColorRef)send_msg(c, @selector(CGColor)));
+        ok = true;
+      }
+    }
+
+    if (!ok)
+      HIThemeSetFill(kThemeBrushDialogBackgroundActive,NULL,ctx,kHIThemeOrientationNormal);
+
     CGRect rect=CGRectMake(r->left,r->top,r->right-r->left,r->bottom-r->top);
     CGContextFillRect(ctx,rect);	         
   }
@@ -1631,7 +1945,7 @@ HBITMAP CreateBitmap(int width, int height, int numplanes, int bitsperpixel, uns
                                                                colorSpaceName:NSDeviceRGBColorSpace
                                                                 bitmapFormat:NSAlphaFirstBitmapFormat 
                                                                  bytesPerRow:0 bitsPerPixel:0];    
-  if (!rep) return 0;
+  if (WDL_NOT_NORMALLY(!rep)) return 0;
   unsigned char* p = [rep bitmapData];
   const int pspan = (int)[rep bytesPerRow]; // might not be the same as width
   
@@ -1678,7 +1992,7 @@ HIMAGELIST ImageList_CreateEx()
 BOOL ImageList_Remove(HIMAGELIST list, int idx)
 {
   WDL_PtrList<HGDIOBJ__>* imglist=(WDL_PtrList<HGDIOBJ__>*)list;
-  if (imglist && idx < imglist->GetSize())
+  if (WDL_NORMALLY(imglist) && idx < imglist->GetSize())
   {
     if (idx < 0) 
     {
@@ -1704,14 +2018,14 @@ BOOL ImageList_Remove(HIMAGELIST list, int idx)
 
 void ImageList_Destroy(HIMAGELIST list)
 {
-  if (!list) return;
+  if (WDL_NOT_NORMALLY(!list)) return;
   ImageList_Remove(list, -1);
   delete (WDL_PtrList<HGDIOBJ__>*)list;
 }
 
 int ImageList_ReplaceIcon(HIMAGELIST list, int offset, HICON image)
 {
-  if (!image || !list) return -1;
+  if (WDL_NOT_NORMALLY(!image || !list)) return -1;
   WDL_PtrList<HGDIOBJ__> *l=(WDL_PtrList<HGDIOBJ__> *)list;
 
   HGDIOBJ__ *imgsrc = (HGDIOBJ__*)image;
@@ -1740,7 +2054,7 @@ int ImageList_ReplaceIcon(HIMAGELIST list, int offset, HICON image)
 
 int ImageList_Add(HIMAGELIST list, HBITMAP image, HBITMAP mask)
 {
-  if (!image || !list) return -1;
+  if (WDL_NOT_NORMALLY(!image || !list)) return -1;
   WDL_PtrList<HGDIOBJ__> *l=(WDL_PtrList<HGDIOBJ__> *)list;
   
   HGDIOBJ__ *imgsrc = (HGDIOBJ__*)image;
@@ -1789,6 +2103,27 @@ int AddFontResourceEx(LPCTSTR str, DWORD fl, void *pdv)
   CFRelease(s);
   CFRelease(r);
   return v;
+}
+
+bool SWELL_osx_is_dark_mode(int mode) // mode=0 for enabled, 1=allowed
+{
+  static DWORD lastchk;
+  static char last_res,c;
+  if (!c)
+  {
+    NSUserDefaults *def = SWELL_GDI_GetOSXVersion() >= 0x10d0 ? [NSUserDefaults standardUserDefaults] : NULL;
+    c = (def && [def objectForKey:@"NSRequiresAquaSystemAppearance"] && [def boolForKey:@"NSRequiresAquaSystemAppearance"] == NO) ? 1 : -1;
+  }
+  if (c<0) return false;
+  if (mode == 1) return true;
+
+  const DWORD now = GetTickCount();
+  if (!last_res || (now-lastchk) > 1000)
+  {
+    lastchk = now;
+    last_res = [[[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"] ? 1 : -1;
+  }
+  return last_res>0;
 }
 
 

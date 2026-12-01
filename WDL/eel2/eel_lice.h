@@ -115,7 +115,6 @@ EEL_LICE_FUNCDEF void (*LICE__DestroyFont)(LICE_IFont* font);
 EEL_LICE_FUNCDEF LICE_IFont *(*LICE_CreateFont)();
 EEL_LICE_FUNCDEF void (*LICE__SetFromHFont)(LICE_IFont* ifont, HFONT font, int flags);
 EEL_LICE_FUNCDEF LICE_pixel (*LICE__SetTextColor)(LICE_IFont* ifont, LICE_pixel color);
-EEL_LICE_FUNCDEF LICE_pixel (*LICE__SetBkColor)(LICE_IFont* ifont, LICE_pixel color);
 EEL_LICE_FUNCDEF void (*LICE__SetTextCombineMode)(LICE_IFont* ifont, int mode, float alpha);
 EEL_LICE_FUNCDEF int (*LICE__DrawText)(LICE_IFont* ifont, LICE_IBitmap *bm, const char *str, int strcnt, RECT *rect, UINT dtFlags);
 
@@ -149,11 +148,6 @@ static void LICE__SetFromHFont(LICE_IFont * ifont, HFONT font, int flags)
 static LICE_pixel LICE__SetTextColor(LICE_IFont* ifont, LICE_pixel color)
 {
   if (ifont) return ifont->SetTextColor(color);
-  return 0;
-}
-static LICE_pixel LICE__SetBkColor(LICE_IFont* ifont, LICE_pixel color)
-{
-  if (ifont) return ifont->SetBkColor(color);
   return 0;
 }
 static void LICE__SetTextCombineMode(LICE_IFont* ifont, int mode, float alpha)
@@ -202,6 +196,7 @@ public:
   void resetVarsToStock()
   {
     if (m_gfx_a&&m_gfx_r&&m_gfx_g&&m_gfx_b) *m_gfx_r=*m_gfx_g=*m_gfx_b=*m_gfx_a=1.0;
+    if (m_gfx_a2) *m_gfx_a2=1.0;
     if (m_gfx_dest) *m_gfx_dest=-1.0;
     if (m_mouse_wheel) *m_mouse_wheel=0.0;
     if (m_mouse_hwheel) *m_mouse_hwheel=0.0;
@@ -210,7 +205,73 @@ public:
 
   LICE_IBitmap *m_framebuffer, *m_framebuffer_extra;
   int m_framebuffer_dirty;
-  WDL_TypedBuf<LICE_IBitmap *> m_gfx_images;
+
+  struct img_shared_state
+  {
+    LICE_IBitmap *bm;
+    int refcnt;
+
+    img_shared_state(LICE_IBitmap *b) : bm(b), refcnt(1) { }
+
+    void release()
+    {
+      if (wdl_atomic_decr(&refcnt)==0) delete this;
+    }
+
+    private:
+
+    ~img_shared_state()
+    {
+      s_img_cache_mutex.Enter();
+      for (int x = 0; x < s_img_cache.GetSize(); x ++)
+      {
+        if (s_img_cache.Enumerate(x) == this)
+        {
+          s_img_cache.DeleteByIndex(x);
+          break;
+        }
+      }
+      s_img_cache_mutex.Leave();
+      if (LICE_FUNCTION_VALID(LICE__Destroy)) 
+        LICE__Destroy(bm);
+    }
+  };
+
+  static WDL_StringKeyedArray<img_shared_state *> s_img_cache;
+  static WDL_Mutex s_img_cache_mutex;
+
+  struct img_state
+  {
+    LICE_IBitmap *bm;
+    img_shared_state *shared;
+
+    void clear(LICE_IBitmap *bmnew=NULL, img_shared_state *sharednew=NULL)
+    {
+      if (shared) shared->release();
+      if (bm && LICE_FUNCTION_VALID(LICE__Destroy)) 
+        LICE__Destroy(bm);
+      bm = bmnew;
+      shared = sharednew;
+    }
+    void on_write()
+    {
+      if (shared && WDL_NORMALLY(shared->bm))
+      {
+        const int bmw = LICE__GetWidth(shared->bm), bmh = LICE__GetHeight(shared->bm);
+        bm = __LICE_CreateBitmap(1,bmw,bmh);
+        LICE_ScaledBlit(bm,shared->bm, // copy the entire image
+          0,0,bmw,bmh,
+          0.0f,0.0f,(float)bmw,(float)bmh,
+          1.0f,LICE_BLIT_MODE_COPY);
+        shared->release();
+        shared = NULL;
+      }
+    }
+  };
+
+  bool do_load_image(int img, const char *str);
+
+  WDL_TypedBuf<img_state> m_gfx_images;
   struct gfxFontStruct {
     LICE_IFont *font;
     char last_fontname[128];
@@ -219,19 +280,32 @@ public:
     int last_fontflag;
 
     int use_fonth;
+    int actual_metrics[3]; // ascent, descent, internal leading
   }; 
   WDL_TypedBuf<gfxFontStruct> m_gfx_fonts;
+  enum {
+    EELFONT_FLAG_BOLD = (1<<24),
+    EELFONT_FLAG_ITALIC = (2<<24),
+    EELFONT_FLAG_UNDERLINE = (4<<24),
+    EELFONT_FLAG_MASK = EELFONT_FLAG_BOLD|EELFONT_FLAG_ITALIC|EELFONT_FLAG_UNDERLINE
+  };
+
   int m_gfx_font_active; // -1 for default, otherwise index into gfx_fonts (NOTE: this differs from the exposed API, which defines 0 as default, 1-n)
   LICE_IFont *GetActiveFont() { return m_gfx_font_active>=0&&m_gfx_font_active<m_gfx_fonts.GetSize() && m_gfx_fonts.Get()[m_gfx_font_active].use_fonth ? m_gfx_fonts.Get()[m_gfx_font_active].font : NULL; }
 
-  LICE_IBitmap *GetImageForIndex(EEL_F idx, const char *callername) 
+  LICE_IBitmap *GetImageForIndex(EEL_F idx, const char *callername, bool is_wr=true) 
   { 
     if (idx>-2.0)
     {
       if (idx < 0.0) return m_framebuffer;
 
       const int a = (int)idx;
-      if (a >= 0 && a < m_gfx_images.GetSize()) return m_gfx_images.Get()[a];
+      if (a >= 0 && a < m_gfx_images.GetSize())
+      {
+        img_state *rec = m_gfx_images.Get() + a;
+        if (is_wr) rec->on_write();
+        return rec->shared ? rec->shared->bm : rec->bm;
+      }
     }
     return NULL;
   };
@@ -250,14 +324,16 @@ public:
   }
 
   // R, G, B, A, w, h, x, y, mode(1=add,0=copy)
-  EEL_F *m_gfx_r, *m_gfx_g, *m_gfx_b, *m_gfx_w, *m_gfx_h, *m_gfx_a, *m_gfx_x, *m_gfx_y, *m_gfx_mode, *m_gfx_clear, *m_gfx_texth,*m_gfx_dest;
+  EEL_F *m_gfx_r, *m_gfx_g, *m_gfx_b, *m_gfx_w, *m_gfx_h, *m_gfx_a, *m_gfx_x, *m_gfx_y, *m_gfx_mode, *m_gfx_clear, *m_gfx_texth,*m_gfx_dest, *m_gfx_a2;
   EEL_F *m_mouse_x, *m_mouse_y, *m_mouse_cap, *m_mouse_wheel, *m_mouse_hwheel;
   EEL_F *m_gfx_ext_retina;
 
   NSEEL_VMCTX m_vmref;
   void *m_user_ctx;
 
-  int setup_frame(HWND hwnd, RECT r);
+  int setup_frame(HWND hwnd, RECT r, int _mouse_x=0, int _mouse_y=0, int has_dpi=0); // mouse_x/y used only if hwnd is NULL
+  void finish_draw();
+  void finish_cap(); // called by finish_draw()
 
   void gfx_lineto(EEL_F xpos, EEL_F ypos, EEL_F aaflag);
   void gfx_rectto(EEL_F xpos, EEL_F ypos);
@@ -274,7 +350,6 @@ public:
   void gfx_getimgdim(EEL_F img, EEL_F *w, EEL_F *h);
   EEL_F gfx_setimgdim(int img, EEL_F *w, EEL_F *h);
   void gfx_blurto(EEL_F x, EEL_F y);
-  void gfx_blit(EEL_F img, EEL_F scale, EEL_F rotate);
   void gfx_blitext(EEL_F img, EEL_F *coords, EEL_F angle);
   void gfx_blitext2(int np, EEL_F **parms, int mode); // 0=blit, 1=deltablit
   void gfx_transformblit(EEL_F **parms, int div_w, int div_h, EEL_F *tab); // parms[0]=src, 1-4=x,y,w,h
@@ -284,6 +359,7 @@ public:
   EEL_F gfx_loadimg(void *opaque, int img, EEL_F loadFrom);
   EEL_F gfx_setfont(void *opaque, int np, EEL_F **parms);
   EEL_F gfx_getfont(void *opaque, int np, EEL_F **parms);
+  EEL_F gfx_getdropfile(void *opaque, int np, EEL_F **parms);
 
   LICE_pixel getCurColor();
   int getCurMode();
@@ -301,9 +377,10 @@ public:
   int m_kb_queue[64];
   unsigned char m_kb_queue_valid;
   unsigned char m_kb_queue_pos;
+  HCURSOR m_cursor;
   int m_cursor_resid;
 #ifdef EEL_LICE_LOADTHEMECURSOR
-  char m_cursor_name[128];
+  WDL_FastString m_cursor_name;
 #endif
 
 #ifndef EEL_LICE_STANDALONE_NOINITQUIT
@@ -311,12 +388,25 @@ public:
 #endif
 
 #endif
+
+  DWORD m_last_menu_time;
+  int m_last_menu_cnt;
+
   int m_has_cap; // high 16 bits are current capture state, low 16 bits are temporary flags from mousedown
   bool m_has_had_getch; // set on first gfx_getchar(), makes mouse_cap updated with modifiers even when no mouse click is down
+  int m_cursor_hidden;
+  POINT m_cursor_lastpos; // cursor position (screen coordinates) set on setup_frame
+  POINT m_cursor_hidden_offs; // offset to adjust reported position by
+  POINT m_cursor_initialpos; // position when cursor was hidden
+
+  WDL_PtrList<char> m_ddrop_files;
 };
 
 
 #ifndef EEL_LICE_API_ONLY
+
+WDL_StringKeyedArray<eel_lice_state::img_shared_state *> eel_lice_state::s_img_cache(true);
+WDL_Mutex eel_lice_state::s_img_cache_mutex;
 
 eel_lice_state::eel_lice_state(NSEEL_VMCTX vm, void *ctx, int image_slots, int font_slots)
 {
@@ -325,13 +415,11 @@ eel_lice_state::eel_lice_state(NSEEL_VMCTX vm, void *ctx, int image_slots, int f
   memset(hwnd_standalone_kb_state,0,sizeof(hwnd_standalone_kb_state));
   m_kb_queue_valid=0;
   m_cursor_resid=0;
+  m_cursor = NULL;
 #ifndef EEL_LICE_STANDALONE_NOINITQUIT
   memset(&m_last_undocked_r,0,sizeof(m_last_undocked_r));
 #endif
 
-#ifdef EEL_LICE_LOADTHEMECURSOR
-  m_cursor_name[0]=0;
-#endif
 #endif
   m_user_ctx=ctx;
   m_vmref= vm;
@@ -348,6 +436,7 @@ eel_lice_state::eel_lice_state(NSEEL_VMCTX vm, void *ctx, int image_slots, int f
   m_gfx_g = NSEEL_VM_regvar(vm,"gfx_g");
   m_gfx_b = NSEEL_VM_regvar(vm,"gfx_b");
   m_gfx_a = NSEEL_VM_regvar(vm,"gfx_a");
+  m_gfx_a2 = NSEEL_VM_regvar(vm,"gfx_a2");
 
   m_gfx_w = NSEEL_VM_regvar(vm,"gfx_w");
   m_gfx_h = NSEEL_VM_regvar(vm,"gfx_h");
@@ -367,8 +456,14 @@ eel_lice_state::eel_lice_state(NSEEL_VMCTX vm, void *ctx, int image_slots, int f
 
   if (m_gfx_texth) *m_gfx_texth=8;
 
+  m_cursor_hidden = 0;
+  memset(&m_cursor_lastpos,0,sizeof(m_cursor_lastpos));
+  memset(&m_cursor_hidden_offs,0,sizeof(m_cursor_hidden_offs));
+  memset(&m_cursor_initialpos,0,sizeof(m_cursor_initialpos));
   m_has_cap=0;
   m_has_had_getch=false;
+  m_last_menu_time = GetTickCount() - 100000;
+  m_last_menu_cnt = 0;
 }
 eel_lice_state::~eel_lice_state()
 {
@@ -379,20 +474,17 @@ eel_lice_state::~eel_lice_state()
   {
     LICE__Destroy(m_framebuffer_extra);
     LICE__Destroy(m_framebuffer);
-    int x;
-    for (x=0;x<m_gfx_images.GetSize();x++)
-    {
-      LICE__Destroy(m_gfx_images.Get()[x]);
-    }
   }
+  for (int x=0;x<m_gfx_images.GetSize();x++)
+    m_gfx_images.Get()[x].clear();
   if (LICE_FUNCTION_VALID(LICE__DestroyFont))
   {
-    int x;
-    for (x=0;x<m_gfx_fonts.GetSize();x++)
+    for (int x=0;x<m_gfx_fonts.GetSize();x++)
     {
       if (m_gfx_fonts.Get()[x].font) LICE__DestroyFont(m_gfx_fonts.Get()[x].font);
     }
   }
+  m_ddrop_files.Empty(true,free);
 }
 
 int eel_lice_state::getCurMode()
@@ -424,10 +516,12 @@ LICE_pixel eel_lice_state::getCurColor()
   int red=(int) (*m_gfx_r*255.0);
   int green=(int) (*m_gfx_g*255.0);
   int blue=(int) (*m_gfx_b*255.0);
+  int a2=(int) (*m_gfx_a2*255.0);
   if (red<0) red=0;else if (red>255)red=255;
   if (green<0) green=0;else if (green>255)green=255;
   if (blue<0) blue=0; else if (blue>255) blue=255;
-  return LICE_RGBA(red,green,blue,255);
+  if (a2<0) a2=0; else if (a2>255) a2=255;
+  return LICE_RGBA(red,green,blue,a2);
 }
 
 
@@ -518,7 +612,7 @@ static EEL_F NSEEL_CGEN_CALL _gfx_transformblit(void *opaque, INT_PTR np, EEL_F 
     EEL_F *d = EEL_LICE_RAMFUNC(opaque,7,sz);
     if (!d) return 0.0;
 #else
-    EEL_F **blocks = ctx->m_vmref  ? ((compileContext*)ctx->m_vmref)->ram_state.blocks : 0;
+    EEL_F **blocks = ctx->m_vmref ? ((compileContext*)ctx->m_vmref)->ram_state->blocks : 0;
     if (!blocks || np < 8) return 0.0;
 
     const int addr1= (int) (parms[7][0]+0.5);
@@ -638,13 +732,6 @@ static EEL_F * NSEEL_CGEN_CALL _gfx_getpixel(void *opaque, EEL_F *r, EEL_F *g, E
   return r;
 }
 
-static EEL_F * NSEEL_CGEN_CALL _gfx_blit(void *opaque, EEL_F *img, EEL_F *scale, EEL_F *rotate)
-{
-  eel_lice_state *ctx=EEL_LICE_GET_CONTEXT(opaque);
-  if (ctx) ctx->gfx_blit(*img,*scale,*rotate);
-  return img;
-}
-
 static EEL_F NSEEL_CGEN_CALL _gfx_setfont(void *opaque, INT_PTR np, EEL_F **parms)
 {
   eel_lice_state *ctx=EEL_LICE_GET_CONTEXT(opaque);
@@ -668,9 +755,12 @@ static EEL_F NSEEL_CGEN_CALL _gfx_getfont(void *opaque, INT_PTR np, EEL_F **parm
       NOT_EEL_STRING_UPDATE_STRING(parms[0][0],f->actual_fontname);
 #else
       WDL_FastString *fs=NULL;
-      EEL_STRING_GET_FOR_INDEX(parms[0][0],&fs);
+      EEL_STRING_GET_FOR_WRITE(parms[0][0],&fs);
       if (fs) fs->Set(f->actual_fontname);
 #endif
+      if (np > 1) parms[1][0] = f->actual_metrics[0];
+      if (np > 2) parms[2][0] = f->actual_metrics[1];
+      if (np > 3) parms[3][0] = f->actual_metrics[2];
     }
     return idx;
   }
@@ -705,7 +795,7 @@ static EEL_F * NSEEL_CGEN_CALL _gfx_blitext(void *opaque, EEL_F *img, EEL_F *coo
         
     EEL_F buf[10];
     int x;
-    EEL_F **blocks = ctx->m_vmref  ? ((compileContext*)ctx->m_vmref)->ram_state.blocks : 0;
+    EEL_F **blocks = ctx->m_vmref ? ((compileContext*)ctx->m_vmref)->ram_state->blocks : 0;
     if (!blocks) return img;
     for (x = 0;x < 10; x ++)
     {
@@ -743,6 +833,12 @@ static EEL_F NSEEL_CGEN_CALL _gfx_loadimg(void *opaque, EEL_F *img, EEL_F *fr)
   return 0.0;
 }
 
+static EEL_F NSEEL_CGEN_CALL _gfx_getdropfile(void *opaque, INT_PTR np, EEL_F **parms)
+{
+  eel_lice_state *ctx=EEL_LICE_GET_CONTEXT(opaque);
+  if (ctx) return ctx->gfx_getdropfile(opaque,(int) np, parms);
+  return 0.0;
+}
 static EEL_F NSEEL_CGEN_CALL _gfx_setimgdim(void *opaque, EEL_F *img, EEL_F *w, EEL_F *h)
 {
   eel_lice_state *ctx=EEL_LICE_GET_CONTEXT(opaque);
@@ -750,8 +846,10 @@ static EEL_F NSEEL_CGEN_CALL _gfx_setimgdim(void *opaque, EEL_F *img, EEL_F *w, 
   return 0.0;
 }
 
-
-
+static EEL_F NSEEL_CGEN_CALL _gfx_getsyscol(void* ctxe, INT_PTR np, EEL_F **parms)
+{
+  return (EEL_F)LICE_RGBA_FROMNATIVE(GetSysColor(COLOR_3DFACE));
+}
 
 void eel_lice_state::gfx_lineto(EEL_F xpos, EEL_F ypos, EEL_F aaflag)
 {
@@ -952,7 +1050,7 @@ void eel_lice_state::gfx_getimgdim(EEL_F img, EEL_F *w, EEL_F *h)
   if (!LICE__GetWidth || !LICE__GetHeight) return;
 #endif
 
-  LICE_IBitmap *bm=GetImageForIndex(img,"gfx_getimgdim"); 
+  LICE_IBitmap *bm=GetImageForIndex(img,"gfx_getimgdim",false); 
   if (bm)
   {
     *w=LICE__GetWidth(bm);
@@ -960,6 +1058,50 @@ void eel_lice_state::gfx_getimgdim(EEL_F img, EEL_F *w, EEL_F *h)
   }
 }
 
+EEL_F eel_lice_state::gfx_getdropfile(void *opaque, int np, EEL_F **parms)
+{
+  const int idx = (int) parms[0][0];
+  if (idx<0) m_ddrop_files.Empty(true,free);
+  if (idx < 0 || idx >= m_ddrop_files.GetSize()) return 0.0;
+
+#ifdef NOT_EEL_STRING_UPDATE_STRING
+  NOT_EEL_STRING_UPDATE_STRING(parms[1][0],m_ddrop_files.Get(idx));
+#else
+  if (np > 1) 
+  {
+    EEL_STRING_MUTEXLOCK_SCOPE
+    WDL_FastString *fs=NULL;
+    EEL_STRING_GET_FOR_WRITE(parms[1][0], &fs);
+    if (fs) fs->Set(m_ddrop_files.Get(idx));
+  }
+#endif
+  return 1.0;
+}
+
+bool eel_lice_state::do_load_image(int img, const char *str)
+{
+  s_img_cache_mutex.Enter();
+  img_shared_state *s = s_img_cache.Get(str);
+  if (s)
+  {
+    wdl_atomic_incr(&s->refcnt);
+  }
+  else
+  {
+    s_img_cache_mutex.Leave();
+
+    LICE_IBitmap *bm = LICE_LoadImage(str,NULL,false);
+    if (!bm) return false;
+
+    s = new img_shared_state(bm);
+    s_img_cache_mutex.Enter();
+    s_img_cache.Insert(str,s);
+  }
+  s_img_cache_mutex.Leave();
+  m_gfx_images.Get()[img].clear(NULL,s);
+
+  return true;
+}
 
 EEL_F eel_lice_state::gfx_loadimg(void *opaque, int img, EEL_F loadFrom)
 {
@@ -974,13 +1116,8 @@ EEL_F eel_lice_state::gfx_loadimg(void *opaque, int img, EEL_F loadFrom)
 
     if (ok && fs.GetLength())
     {
-      LICE_IBitmap *bm = LICE_LoadImage(fs.Get(),NULL,false);
-      if (bm)
-      {
-        LICE__Destroy(m_gfx_images.Get()[img]);
-        m_gfx_images.Get()[img]=bm;
+      if (do_load_image(img,fs.Get()))
         return img;
-      }
     }
   }
   return -1.0;
@@ -997,16 +1134,17 @@ EEL_F eel_lice_state::gfx_setimgdim(int img, EEL_F *w, EEL_F *h)
   int use_w = (int)*w;
   int use_h = (int)*h;
   if (use_w<1 || use_h < 1) use_w=use_h=0;
-  if (use_w > 2048) use_w=2048;
-  if (use_h > 2048) use_h=2048;
+  if (use_w > 8192) use_w=8192;
+  if (use_h > 8192) use_h=8192;
   
   LICE_IBitmap *bm=NULL;
   if (img >= 0 && img < m_gfx_images.GetSize()) 
   {
-    bm=m_gfx_images.Get()[img];  
+    m_gfx_images.Get()[img].on_write();
+    bm=m_gfx_images.Get()[img].bm;
     if (!bm) 
     {
-      m_gfx_images.Get()[img] = bm = __LICE_CreateBitmap(1,use_w,use_h);
+      m_gfx_images.Get()[img].bm = bm = __LICE_CreateBitmap(1,use_w,use_h);
       rv=!!bm;
     }
     else 
@@ -1059,7 +1197,7 @@ void eel_lice_state::gfx_transformblit(EEL_F **parms, int div_w, int div_h, EEL_
 #endif 
     ) return;
 
-  LICE_IBitmap *bm=GetImageForIndex(parms[0][0],"gfx_transformblit:src"); 
+  LICE_IBitmap *bm=GetImageForIndex(parms[0][0],"gfx_transformblit:src",false); 
   if (!bm) return;
 
   const int bmw=LICE__GetWidth(bm);
@@ -1098,7 +1236,11 @@ EEL_F eel_lice_state::gfx_setfont(void *opaque, int np, EEL_F **parms)
       
       bool doCreate=false;
       int fontflag=0;
-      if (!s->font) s->actual_fontname[0]=0;
+      if (!s->font)
+      {
+        s->actual_fontname[0]=0;
+        memset(s->actual_metrics,0,sizeof(s->actual_metrics));
+      }
 
       {
         EEL_STRING_MUTEXLOCK_SCOPE
@@ -1113,14 +1255,19 @@ EEL_F eel_lice_state::gfx_setfont(void *opaque, int np, EEL_F **parms)
           unsigned int c = np > 3 ? (unsigned int) parms[3][0] : 0;
           while (c)
           {
-            if (toupper(c&0xff)=='B') fontflag|=1;
-            else if (toupper(c&0xff)=='I') fontflag|=2;
-            else if (toupper(c&0xff)=='U') fontflag|=4;
-            else if (toupper(c&0xff)=='R') fontflag|=16; //LICE_FONT_FLAG_FX_BLUR
-            else if (toupper(c&0xff)=='V') fontflag|=32;//LICE_FONT_FLAG_FX_INVERT
-            else if (toupper(c&0xff)=='M') fontflag|=64;//LICE_FONT_FLAG_FX_MONO
-            else if (toupper(c&0xff)=='S') fontflag|=128; //LICE_FONT_FLAG_FX_SHADOW
-            else if (toupper(c&0xff)=='O') fontflag|=256; //LICE_FONT_FLAG_FX_OUTLINE
+            switch (toupper_safe(c&0xff))
+            {
+              case 'B': fontflag|=EELFONT_FLAG_BOLD; break;
+              case 'I': fontflag|=EELFONT_FLAG_ITALIC; break;
+              case 'U': fontflag|=EELFONT_FLAG_UNDERLINE; break;
+              case 'R': fontflag|=16; break;   //LICE_FONT_FLAG_FX_BLUR
+              case 'V': fontflag|=32; break;   //LICE_FONT_FLAG_FX_INVERT
+              case 'M': fontflag|=64; break;   //LICE_FONT_FLAG_FX_MONO
+              case 'S': fontflag|=128; break;  //LICE_FONT_FLAG_FX_SHADOW
+              case 'O': fontflag|=256; break;  //LICE_FONT_FLAG_FX_OUTLINE
+              case 'Z': fontflag|=1; break;    //LICE_FONT_FLAG_VERTICAL
+              case 'Y': fontflag|=1|2; break;  //LICE_FONT_FLAG_VERTICAL|LICE_FONT_FLAG_VERTICAL_BOTTOMUP
+            }
             c>>=8;
           }
         }
@@ -1138,10 +1285,25 @@ EEL_F eel_lice_state::gfx_setfont(void *opaque, int np, EEL_F **parms)
       if (doCreate)
       {
         s->actual_fontname[0]=0;
+        memset(s->actual_metrics,0,sizeof(s->actual_metrics));
         if (!s->font) s->font=LICE_CreateFont();
         if (s->font)
         {
-          HFONT hf=CreateFont(sz,0,0,0,(fontflag&1) ? FW_BOLD : FW_NORMAL,!!(fontflag&2),!!(fontflag&4),FALSE,ANSI_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,DEFAULT_QUALITY,DEFAULT_PITCH,s->last_fontname);
+          const int fw = (fontflag&EELFONT_FLAG_BOLD) ? FW_BOLD : FW_NORMAL;
+          const bool italic = !!(fontflag&EELFONT_FLAG_ITALIC);
+          const bool underline = !!(fontflag&EELFONT_FLAG_UNDERLINE);
+          HFONT hf=NULL;
+#if defined(_WIN32) && !defined(WDL_NO_SUPPORT_UTF8)
+          WCHAR wf[256];
+          if (WDL_DetectUTF8(s->last_fontname)>0 &&
+              GetVersion()<0x80000000 &&
+              MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s->last_fontname,-1,wf,256))
+          {
+            hf = CreateFontW(sz,0,0,0,fw,italic,underline,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,DEFAULT_QUALITY,DEFAULT_PITCH,wf);
+          }
+#endif
+          if (!hf) hf = CreateFont(sz,0,0,0,fw,italic,underline,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,DEFAULT_QUALITY,DEFAULT_PITCH,s->last_fontname);
+
           if (!hf)
           {
             s->use_fonth=0; // disable this font
@@ -1161,13 +1323,27 @@ EEL_F eel_lice_state::gfx_setfont(void *opaque, int np, EEL_F **parms)
               {
                 oldFont = SelectObject(hdc,hf);
                 GetTextMetrics(hdc,&tm);
-                GetTextFace(hdc, sizeof(s->actual_fontname), s->actual_fontname);
+
+#if defined(_WIN32) && !defined(WDL_NO_SUPPORT_UTF8)
+                if (GetVersion()<0x80000000 &&
+                    GetTextFaceW(hdc,sizeof(wf)/sizeof(wf[0]),wf) &&
+                    WideCharToMultiByte(CP_UTF8,0,wf,-1,s->actual_fontname,sizeof(s->actual_fontname),NULL,NULL))
+                {
+                  s->actual_fontname[sizeof(s->actual_fontname)-1]=0;
+                }
+                else
+#endif
+                  GetTextFace(hdc, sizeof(s->actual_fontname), s->actual_fontname);
+
+                s->actual_metrics[0] = tm.tmAscent;
+                s->actual_metrics[1] = tm.tmDescent;
+                s->actual_metrics[2] = tm.tmInternalLeading;
                 SelectObject(hdc,oldFont);
               }
             }
 
             s->use_fonth=wdl_max(tm.tmHeight,1);
-            LICE__SetFromHFont(s->font,hf,512 | (fontflag&(511-15)));//LICE_FONT_FLAG_OWNS_HFONT);
+            LICE__SetFromHFont(s->font,hf, (fontflag & ~EELFONT_FLAG_MASK) | 512 /*LICE_FONT_FLAG_OWNS_HFONT*/);
           }
         }
       }
@@ -1205,7 +1381,7 @@ void eel_lice_state::gfx_blitext2(int np, EEL_F **parms, int blitmode)
 #endif 
     ) return;
 
-  LICE_IBitmap *bm=GetImageForIndex(parms[0][0],"gfx_blitext2:src"); 
+  LICE_IBitmap *bm=GetImageForIndex(parms[0][0],"gfx_blitext2:src",false); 
   if (!bm) return;
 
   const int bmw=LICE__GetWidth(bm);
@@ -1213,8 +1389,8 @@ void eel_lice_state::gfx_blitext2(int np, EEL_F **parms, int blitmode)
   
   // 0=img, 1=scale, 2=rotate
   double coords[8];
-  const double sc = blitmode==0 ? parms[1][0] : 1.0,
-            angle = blitmode==0 ? parms[2][0] : 0.0;
+  const double sc = blitmode==0 && np > 1 ? parms[1][0] : 1.0,
+            angle = blitmode==0 && np > 2 ? parms[2][0] : 0.0;
   if (blitmode==0)
   {
     parms+=2;
@@ -1233,7 +1409,9 @@ void eel_lice_state::gfx_blitext2(int np, EEL_F **parms, int blitmode)
   const bool isFromFB = bm == m_framebuffer;
   SetImageDirty(dest);
  
-  if (bm == dest && CoordsSrcDestOverlap(coords))
+  if (bm == dest &&
+      (blitmode != 0 || np > 1) && // legacy behavior to matech previous gfx_blit(3parm), do not use temp buffer
+      CoordsSrcDestOverlap(coords))
   {
     if (!m_framebuffer_extra && LICE_FUNCTION_VALID(__LICE_CreateBitmap)) m_framebuffer_extra=__LICE_CreateBitmap(0,bmw,bmh);
     if (m_framebuffer_extra)
@@ -1258,7 +1436,7 @@ void eel_lice_state::gfx_blitext2(int np, EEL_F **parms, int blitmode)
                 np > 12 ? (float)parms[12][0]:1.0f, // dtdy
                 np > 13 ? (float)parms[13][0]:0.0f, // dsdxdy
                 np > 14 ? (float)parms[14][0]:0.0f, // dtdxdy
-                true, (float)*m_gfx_a,getCurModeForBlit(isFromFB));
+                np <= 15 || parms[15][0] > 0.5, (float)*m_gfx_a,getCurModeForBlit(isFromFB));
   }
   else if (fabs(angle)>0.000000001)
   {
@@ -1285,7 +1463,7 @@ void eel_lice_state::gfx_blitext(EEL_F img, EEL_F *coords, EEL_F angle)
 #endif 
     ) return;
 
-  LICE_IBitmap *bm=GetImageForIndex(img,"gfx_blitext:src");
+  LICE_IBitmap *bm=GetImageForIndex(img,"gfx_blitext:src",false);
   if (!bm) return;
   
   SetImageDirty(dest);
@@ -1322,35 +1500,6 @@ void eel_lice_state::gfx_blitext(EEL_F img, EEL_F *coords, EEL_F angle)
   }
 }
 
-void eel_lice_state::gfx_blit(EEL_F img, EEL_F scale, EEL_F rotate)
-{
-  LICE_IBitmap *dest = GetImageForIndex(*m_gfx_dest,"gfx_blit");
-  if (!dest
-#ifdef DYNAMIC_LICE
-    ||!LICE_ScaledBlit || !LICE_RotatedBlit||!LICE__GetWidth||!LICE__GetHeight
-#endif
-    ) return;
-
-  LICE_IBitmap *bm=GetImageForIndex(img,"gfx_blit:src");
-  
-  if (!bm) return;
-  
-  SetImageDirty(dest);
-  const bool isFromFB = bm == m_framebuffer;
-  
-  int bmw=LICE__GetWidth(bm);
-  int bmh=LICE__GetHeight(bm);
-  if (fabs(rotate)>0.000000001)
-  {
-    LICE_RotatedBlit(dest,bm,(int)*m_gfx_x,(int)*m_gfx_y,(int) (bmw*scale),(int) (bmh*scale),0.0f,0.0f,(float)bmw,(float)bmh,(float)rotate,true, (float)*m_gfx_a,getCurModeForBlit(isFromFB),
-        0.0f,0.0f);
-  }
-  else
-  {
-    LICE_ScaledBlit(dest,bm,(int)*m_gfx_x,(int)*m_gfx_y,(int) (bmw*scale),(int) (bmh*scale),0.0f,0.0f,(float)bmw,(float)bmh, (float)*m_gfx_a,getCurModeForBlit(isFromFB));
-  }
-}
-
 void eel_lice_state::gfx_set(int np, EEL_F **parms)
 {
   if (np < 1) return;
@@ -1360,11 +1509,12 @@ void eel_lice_state::gfx_set(int np, EEL_F **parms)
   if (m_gfx_a) *m_gfx_a = np > 3 ? parms[3][0] : 1.0;
   if (m_gfx_mode) *m_gfx_mode = np > 4 ? parms[4][0] : 0;
   if (np > 5 && m_gfx_dest) *m_gfx_dest = parms[5][0];
+  if (m_gfx_a2) *m_gfx_a2 = np > 6 ? parms[6][0] : 1.0;
 }
 
 void eel_lice_state::gfx_getpixel(EEL_F *r, EEL_F *g, EEL_F *b)
 {
-  LICE_IBitmap *dest = GetImageForIndex(*m_gfx_dest,"gfx_getpixel");
+  LICE_IBitmap *dest = GetImageForIndex(*m_gfx_dest,"gfx_getpixel",false);
   if (!dest) return;
 
   int ret=LICE_FUNCTION_VALID(LICE_GetPixel)?LICE_GetPixel(dest,(int)*m_gfx_x, (int)*m_gfx_y):0;
@@ -1419,14 +1569,13 @@ static int __drawTextWithFont(LICE_IBitmap *dest, const RECT *rect, LICE_IFont *
   { 
     int xpos=rect->left, ypos=rect->top;
     int x;
-    const int sxpos = xpos;
     int maxx=0,maxy=0;
 
     LICE_SubBitmap sbm(
 #ifdef DYNAMIC_LICE
         (LICE_IBitmap_disabledAPI*)
 #endif
-        dest,rect->left,rect->top,rect->right-rect->left,rect->bottom-rect->top);
+        dest,rect->left,rect->top,(flags & DT_NOCLIP)?0:(rect->right-rect->left),(flags & DT_NOCLIP)?0:(rect->bottom-rect->top));
 
     if (!measureOnly)
     {
@@ -1441,7 +1590,8 @@ static int __drawTextWithFont(LICE_IBitmap *dest, const RECT *rect, LICE_IFont *
       {
         EEL_F w=0.0,h=0.0;
         EEL_F *mo[2] = { &w,&h};
-        __drawTextWithFont(dest,rect,NULL,buf,buflen,0,0,0.0f,0,NULL,mo);
+        RECT tr={0,};
+        __drawTextWithFont(dest,&tr,NULL,buf,buflen,0,0,0.0f,0,NULL,mo);
 
         if (flags & DT_RIGHT) xpos += (rect->right-rect->left) - (int)floor(w);
         else if (flags & DT_CENTER) xpos += (rect->right-rect->left)/2 - (int)floor(w*.5);
@@ -1450,7 +1600,7 @@ static int __drawTextWithFont(LICE_IBitmap *dest, const RECT *rect, LICE_IFont *
         else if (flags & DT_VCENTER) ypos += (rect->bottom-rect->top)/2 - (int)floor(h*.5);
       }
     }
-
+    const int sxpos = xpos;
 
     if (LICE_FUNCTION_VALID(LICE_DrawChar)) for(x=0;x<buflen;x++)
     {
@@ -1458,6 +1608,7 @@ static int __drawTextWithFont(LICE_IBitmap *dest, const RECT *rect, LICE_IFont *
       {
         case '\n': 
           ypos += 8; 
+          WDL_FALLTHROUGH;
         case '\r': 
           xpos = sxpos; 
         break;
@@ -1536,12 +1687,18 @@ static HMENU PopulateMenuFromStr(const char** str, int* startid)
 
 EEL_F eel_lice_state::gfx_showmenu(void* opaque, EEL_F** parms, int nparms)
 {
-  if (!hwnd_standalone) return 0.0;
-
-  WDL_FastString* fs=NULL;
-  const char* p=EEL_STRING_GET_FOR_INDEX(parms[0][0], &fs);
+  const char* p=EEL_STRING_GET_FOR_INDEX(parms[0][0], NULL);
   if (!p || !p[0]) return 0.0;
-  if (fs) {}
+
+  if ((GetTickCount()-m_last_menu_time) < (m_last_menu_cnt>=5 ? 3000 : 500))
+  {
+    if (m_last_menu_cnt >= 5) return 0;
+    m_last_menu_cnt++;
+  }
+  else
+  {
+    m_last_menu_cnt=0;
+  }
 
   int id=1;
   HMENU hm=PopulateMenuFromStr(&p, &id);
@@ -1549,9 +1706,35 @@ EEL_F eel_lice_state::gfx_showmenu(void* opaque, EEL_F** parms, int nparms)
   int ret=0;
   if (hm)
   {
-    POINT pt = { (short)*m_gfx_x, (short)*m_gfx_y };
-    ClientToScreen(hwnd_standalone, &pt);
-    ret=TrackPopupMenu(hm, TPM_NONOTIFY|TPM_RETURNCMD, pt.x, pt.y, 0, hwnd_standalone, NULL);
+    POINT pt;
+    HWND par = hwnd_standalone;
+    if (par)
+    {
+#ifdef __APPLE__
+      if (*m_gfx_ext_retina > 1.0) 
+      { 
+        pt.x = (short)(*m_gfx_x * .5);
+        pt.y = (short)(*m_gfx_y * .5);
+      }
+      else
+#endif
+      {
+        pt.x = (short)*m_gfx_x;
+        pt.y = (short)*m_gfx_y;
+      }
+      ClientToScreen(par, &pt);
+    }
+    else
+    {
+#ifdef EEL_LICE_STANDALONE_PARENT
+      par = EEL_LICE_STANDALONE_PARENT(opaque);
+#endif
+      GetCursorPos(&pt);
+    }
+
+    ret=TrackPopupMenu(hm, TPM_NONOTIFY|TPM_RETURNCMD, pt.x, pt.y, 0, par, NULL);
+    m_last_menu_time = GetTickCount();
+    if (ret) m_last_menu_cnt = 0;
     DestroyMenu(hm);
   }
   return (EEL_F)ret;
@@ -1561,18 +1744,51 @@ EEL_F eel_lice_state::gfx_setcursor(void* opaque, EEL_F** parms, int nparms)
 {
   if (!hwnd_standalone) return 0.0;
 
-  m_cursor_resid=(int)parms[0][0];
-
-#ifdef EEL_LICE_LOADTHEMECURSOR
-  m_cursor_name[0]=0;
-  if (nparms > 1)
+  bool chg = false;
+  const int nc = (int)parms[0][0];
+  if (m_cursor_resid != nc)
   {
-    WDL_FastString* fs=NULL;
-    const char* p=EEL_STRING_GET_FOR_INDEX(parms[1][0], &fs);
-    if (p && p[0]) lstrcpyn(m_cursor_name, p, sizeof(m_cursor_name));
-    if (fs) {}
+    m_cursor_resid = nc;
+    chg = true;
+  }
+
+  const char *p = NULL;
+#ifdef EEL_LICE_LOADTHEMECURSOR
+  EEL_STRING_MUTEXLOCK_SCOPE
+  if (nparms > 1) p=EEL_STRING_GET_FOR_INDEX(parms[1][0], NULL);
+
+  if (strcmp(p?p:"",m_cursor_name.Get()))
+  {
+    m_cursor_name.Set(p?p:"");
+    chg = true;
   }
 #endif
+
+  if (chg)
+  {
+    m_cursor = NULL;
+    if (!p || !*p) m_cursor = m_cursor_resid > 0 ? LoadCursor(NULL, MAKEINTRESOURCE(m_cursor_resid)) : NULL;
+#ifdef EEL_LICE_LOADTHEMECURSOR
+    else m_cursor = EEL_LICE_LOADTHEMECURSOR(m_cursor_resid, p);
+#endif
+
+    bool do_set = GetCapture() == hwnd_standalone;
+    if (!do_set && GetFocus() == hwnd_standalone)
+    {
+      POINT pt;
+      RECT r;
+      GetCursorPos(&pt);
+      ScreenToClient(hwnd_standalone,&pt);
+      GetClientRect(hwnd_standalone,&r);
+      do_set = PtInRect(&r,pt)!=0;
+    }
+
+    if (do_set)
+    {
+      SetCursor(m_cursor ? m_cursor : LoadCursor(NULL,IDC_ARROW));
+    }
+  }
+
   return 1.0;
 }
 
@@ -1630,7 +1846,6 @@ void eel_lice_state::gfx_drawstr(void *opaque, EEL_F **parms, int nparms, int fo
 
   if (s_len)
   {
-    SetImageDirty(dest);
     if (formatmode>=2)
     {
       if (nfmtparms==2)
@@ -1651,6 +1866,7 @@ void eel_lice_state::gfx_drawstr(void *opaque, EEL_F **parms, int nparms, int fo
         r.right=(int)*parms[2];
         r.bottom=(int)*parms[3];
       }
+      SetImageDirty(dest);
       *m_gfx_x=__drawTextWithFont(dest,&r,GetActiveFont(),s,s_len,
         getCurColor(),getCurMode(),(float)*m_gfx_a,flags,m_gfx_y,NULL);
     }
@@ -1697,20 +1913,36 @@ void eel_lice_state::gfx_drawnumber(EEL_F n, EEL_F ndigits)
                            getCurColor(),getCurMode(),(float)*m_gfx_a,DT_NOCLIP,NULL,NULL);
 }
 
-int eel_lice_state::setup_frame(HWND hwnd, RECT r)
+int eel_lice_state::setup_frame(HWND hwnd, RECT r, int _mouse_x, int _mouse_y, int has_dpi)
 {
   int use_w = r.right - r.left;
   int use_h = r.bottom - r.top;
 
-  POINT pt;
-  GetCursorPos(&pt);
-  ScreenToClient(hwnd,&pt);
-  *m_mouse_x=pt.x-r.left;
-  *m_mouse_y=pt.y-r.top;
-  if (*m_gfx_ext_retina > 0.0)
+  POINT pt = { _mouse_x, _mouse_y };
+  GetCursorPos(&m_cursor_lastpos);
+  if (hwnd)
+  {
+    pt = m_cursor_lastpos;
+    ScreenToClient(hwnd,&pt);
+  }
+
+  int curs_x = pt.x - r.left, curs_y = pt.y - r.top;
+  if (m_has_cap && m_cursor_hidden)
+  {
+    curs_x += m_cursor_hidden_offs.x;
+    curs_y += m_cursor_hidden_offs.y;
+  }
+  *m_mouse_x = curs_x;
+  *m_mouse_y = curs_y;
+
+  if (has_dpi>0 && *m_gfx_ext_retina > 0.0)
+  {
+    *m_gfx_ext_retina = has_dpi/256.0;
+  }
+  else if (*m_gfx_ext_retina > 0.0)
   {
 #ifdef __APPLE__
-    *m_gfx_ext_retina = SWELL_IsRetinaHWND(hwnd) ? 2.0 : 1.0;
+    *m_gfx_ext_retina = (hwnd && SWELL_IsRetinaHWND(hwnd)) ? 2.0 : 1.0;
     if (*m_gfx_ext_retina > 1.0)
     {
       *m_mouse_x *= 2.0;
@@ -1735,6 +1967,9 @@ int eel_lice_state::setup_frame(HWND hwnd, RECT r)
          if (dpi != 96)
            *m_gfx_ext_retina = dpi / 96.0;
        }
+    #else
+       const int rsc = SWELL_GetScaling256();
+       if (rsc > 256) *m_gfx_ext_retina = rsc/256.0;
     #endif
 #endif
   }
@@ -1775,19 +2010,19 @@ int eel_lice_state::setup_frame(HWND hwnd, RECT r)
     if (GetAsyncKeyState(VK_RBUTTON)&0x8000) vflags|=swap?1:2;
     if (GetAsyncKeyState(VK_MBUTTON)&0x8000) vflags|=64;
   }
-  if (m_has_cap || (m_has_had_getch && GetFocus()==hwnd))
+  if (m_has_cap || (m_has_had_getch && hwnd && GetFocus()==hwnd))
   {
     if (GetAsyncKeyState(VK_CONTROL)&0x8000) vflags|=4;
     if (GetAsyncKeyState(VK_SHIFT)&0x8000) vflags|=8;
     if (GetAsyncKeyState(VK_MENU)&0x8000) vflags|=16;
-    if (GetAsyncKeyState(VK_LWIN)&0x8000) vflags|=32;
+    if ((GetAsyncKeyState(VK_LWIN)&0x8000) || (GetAsyncKeyState(VK_RWIN)&0x8000)) vflags|=32;
   }
   m_has_cap &= 0xf0000;
 
   *m_mouse_cap=(EEL_F)vflags;
 
   *m_gfx_dest = -1.0; // m_framebuffer
-  *m_gfx_a= 1.0; // default to full alpha every call
+  *m_gfx_a2 = *m_gfx_a = 1.0; // default to full alpha every call
   int fh;
   if (m_gfx_font_active>=0&&m_gfx_font_active<m_gfx_fonts.GetSize() && (fh=m_gfx_fonts.Get()[m_gfx_font_active].use_fonth)>0)
     *m_gfx_texth=fh;
@@ -1795,6 +2030,71 @@ int eel_lice_state::setup_frame(HWND hwnd, RECT r)
     *m_gfx_texth = 8;
   
   return dr;
+}
+
+void eel_lice_state::finish_cap()
+{
+  if (m_has_cap &&
+      // todo allow_mouse_hiding or something (tablet mode etc)
+      m_mouse_cap &&
+      (((int)*m_mouse_cap)&65536))
+  {
+    if (!m_cursor_hidden)
+    {
+      m_cursor_initialpos = m_cursor_lastpos;
+      int v;
+      do m_cursor_hidden++; while ((v=ShowCursor(FALSE))>=0);
+      if (v < -3 && m_cursor_hidden>1)
+      {
+        m_cursor_hidden--;
+        ShowCursor(TRUE);
+      }
+    }
+    if (m_cursor_hidden)
+    {
+#ifdef _WIN32
+      CURSORINFO ci={sizeof(ci)};
+      GetCursorInfo(&ci);
+#endif
+      if (
+#ifdef _WIN32
+        !(ci.flags&2) &&
+#endif
+        SetCursorPos(m_cursor_initialpos.x,m_cursor_initialpos.y))
+      {
+        // repositioned, adjust m_cursor_hidden_offs
+        m_cursor_hidden_offs.x += m_cursor_lastpos.x - m_cursor_initialpos.x;
+        int dy = m_cursor_lastpos.y - m_cursor_initialpos.y;
+#ifdef __APPLE__
+        dy = -dy;
+#endif
+        m_cursor_hidden_offs.y += dy;
+      }
+    }
+  }
+  else if (m_cursor_hidden>0)
+  {
+    memset(&m_cursor_hidden_offs,0,sizeof(m_cursor_hidden_offs));
+    while (m_cursor_hidden>0) { m_cursor_hidden--; ShowCursor(TRUE); }
+  }
+}
+void eel_lice_state::finish_draw()
+{
+  finish_cap();
+  if (hwnd_standalone && m_framebuffer_dirty) 
+  {
+#ifdef __APPLE__
+    void *p = SWELL_InitAutoRelease();
+#endif
+
+    InvalidateRect(hwnd_standalone,NULL,FALSE);
+    UpdateWindow(hwnd_standalone);
+
+#ifdef __APPLE__
+    SWELL_QuitAutoRelease(p);
+#endif
+    m_framebuffer_dirty = 0;
+  }
 }
 
 #ifndef EEL_LICE_NO_REGISTER
@@ -1827,12 +2127,13 @@ void eel_lice_register()
   NSEEL_addfunc_retptr("gfx_getimgdim",3,NSEEL_PProc_THIS,&_gfx_getimgdim);
   NSEEL_addfunc_retval("gfx_setimgdim",3,NSEEL_PProc_THIS,&_gfx_setimgdim);
   NSEEL_addfunc_retval("gfx_loadimg",2,NSEEL_PProc_THIS,&_gfx_loadimg);
-  NSEEL_addfunc_retptr("gfx_blit",3,NSEEL_PProc_THIS,&_gfx_blit);
   NSEEL_addfunc_retptr("gfx_blitext",3,NSEEL_PProc_THIS,&_gfx_blitext);
-  NSEEL_addfunc_varparm("gfx_blit",4,NSEEL_PProc_THIS,&_gfx_blit2);
+  NSEEL_addfunc_varparm("gfx_blit",1,NSEEL_PProc_THIS,&_gfx_blit2);
   NSEEL_addfunc_varparm("gfx_setfont",1,NSEEL_PProc_THIS,&_gfx_setfont);
   NSEEL_addfunc_varparm("gfx_getfont",1,NSEEL_PProc_THIS,&_gfx_getfont);
   NSEEL_addfunc_varparm("gfx_set",1,NSEEL_PProc_THIS,&_gfx_set);
+  NSEEL_addfunc_varparm("gfx_getdropfile",1,NSEEL_PProc_THIS,&_gfx_getdropfile);
+  NSEEL_addfunc_varparm("gfx_getsyscol",0,NSEEL_PProc_THIS,&_gfx_getsyscol);
 }
 #endif
 
@@ -1840,10 +2141,8 @@ void eel_lice_register()
 
 #ifdef _WIN32
 static HINSTANCE eel_lice_hinstance;
-static const char *eel_lice_standalone_classname;
 #endif
-
-HWND eel_lice_standalone_owner;
+static const char *eel_lice_standalone_classname;
 
 #ifdef EEL_LICE_WANT_STANDALONE_UPDATE
 static EEL_F * NSEEL_CGEN_CALL _gfx_update(void *opaque, EEL_F *n)
@@ -1851,39 +2150,33 @@ static EEL_F * NSEEL_CGEN_CALL _gfx_update(void *opaque, EEL_F *n)
   eel_lice_state *ctx=EEL_LICE_GET_CONTEXT(opaque);
   if (ctx)
   {
+    ctx->m_ddrop_files.Empty(true,free);
     if (ctx->hwnd_standalone) 
     {
-      if (ctx->m_framebuffer_dirty) 
-      {
-#ifdef __APPLE__
-        void *p = SWELL_InitAutoRelease();
+#ifndef EEL_LICE_WANT_STANDALONE_UPDATE_NO_SETUPFRAME
+      ctx->finish_draw();
 #endif
 
-        InvalidateRect(ctx->hwnd_standalone,NULL,FALSE);
-        UpdateWindow(ctx->hwnd_standalone);
-
-#ifdef __APPLE__
-        SWELL_QuitAutoRelease(p);
-#endif
-      }
       // run message pump
 #ifndef EEL_LICE_WANT_STANDALONE_UPDATE_NO_MSGPUMP
 
 #ifdef _WIN32
       MSG msg;
-      while (PeekMessage(&msg,NULL,0,0,PM_REMOVE)) 
+      while (PeekMessageW(&msg,NULL,0,0,PM_REMOVE)) 
       {
-	      TranslateMessage(&msg);
-	      DispatchMessage(&msg);
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
       }
 #else
       void SWELL_RunEvents();
       SWELL_RunEvents();
 #endif
 #endif
+#ifndef EEL_LICE_WANT_STANDALONE_UPDATE_NO_SETUPFRAME
       RECT r;
       GetClientRect(ctx->hwnd_standalone,&r);
       ctx->setup_frame(ctx->hwnd_standalone,r);
+#endif
     }
   }
   return n;
@@ -1892,14 +2185,43 @@ static EEL_F * NSEEL_CGEN_CALL _gfx_update(void *opaque, EEL_F *n)
 
 
 
-static EEL_F NSEEL_CGEN_CALL _gfx_getchar(void *opaque, EEL_F *p)
+static EEL_F NSEEL_CGEN_CALL _gfx_getchar(void *opaque, INT_PTR np, EEL_F **plist)
 {
   eel_lice_state *ctx=EEL_LICE_GET_CONTEXT(opaque);
+  if (np > 1) plist[1][0] = 0.0;
   if (ctx)
   {
+    EEL_F *p = plist[0];
     ctx->m_has_had_getch=true;
     if (*p >= 2.0)
     {
+      if (*p == 65536.0 || *p == 65537.0)
+      {
+        int rv = 1;
+        if (ctx->hwnd_standalone)
+        {
+          if (ctx->hwnd_standalone==GetFocus()) rv|=2;
+          if (IsWindowVisible(ctx->hwnd_standalone))
+          {
+            rv|=4;
+            if (*p != 65537.0)
+            {
+              POINT pt;
+              GetCursorPos(&pt);
+              RECT r;
+              GetWindowRect(ctx->hwnd_standalone,&r);
+              if (r.top > r.bottom)
+              {
+                const int a = r.top;
+                r.top = r.bottom;
+                r.bottom = a;
+              }
+              if (PtInRect(&r,pt) && WindowFromPoint(pt) == ctx->hwnd_standalone) rv|=8;
+            }
+          }
+        }
+        return rv;
+      }
       int x;
       const int n = sizeof(ctx->hwnd_standalone_kb_state) / sizeof(ctx->hwnd_standalone_kb_state[0]);
       int *st = ctx->hwnd_standalone_kb_state;
@@ -1913,9 +2235,43 @@ static EEL_F NSEEL_CGEN_CALL _gfx_getchar(void *opaque, EEL_F *p)
     if (ctx->m_kb_queue_valid)
     {
       const int qsize = sizeof(ctx->m_kb_queue)/sizeof(ctx->m_kb_queue[0]);
-      const int a = ctx->m_kb_queue[ctx->m_kb_queue_pos & (qsize-1)];
+      int a = ctx->m_kb_queue[ctx->m_kb_queue_pos & (qsize-1)];
       ctx->m_kb_queue_pos++;
       ctx->m_kb_queue_valid--;
+
+#ifdef _WIN32
+      if (np > 1 && (a>>24) != 'u' && ctx->m_kb_queue_valid > 0)
+      {
+        int a2 = ctx->m_kb_queue[ctx->m_kb_queue_pos & (qsize-1)];
+        if ((a2>>24)=='u')
+        {
+          ctx->m_kb_queue_pos++;
+          ctx->m_kb_queue_valid--;
+          plist[1][0] = (a2&0xffffff);
+        }
+        return a;
+      }
+      else if (ctx->m_kb_queue_valid > 0 && a >= 0x7500D800 && a <= 0x7500D800 + 0x3FF) // 'u' = 0x75
+      {
+        int a2 = ctx->m_kb_queue[ctx->m_kb_queue_pos & (qsize-1)];
+        if (a2 >= 0x7500DC00 && a2 <= 0x7500DC00 + 0x3FF) // surrogate pair
+        {
+          a = 0x75010000 + (((a&0xffff)-0xD800)<<10) + ((a2&0xffff) - 0xDC00);
+          ctx->m_kb_queue_pos++;
+          ctx->m_kb_queue_valid--;
+        }
+      }
+#else
+      if (a > 32 && a < 256 && np > 1)
+        plist[1][0] = a;
+#endif
+      if ((a>>24) == 'u')
+      {
+        if ((a&0xffffff) < 256)
+          a &= 0xff;
+        if (np > 1) plist[1][0] = a&0xffffff;
+      }
+
       return a;
     }
   }
@@ -1935,7 +2291,7 @@ static int eel_lice_key_xlate(int msg, int wParam, int lParam, bool *isAltOut)
     if (lParam & FVIRTKEY)
 #endif
     switch (wParam)
-	  {
+    {
       case VK_HOME: return EEL_MB_C("home");
       case VK_UP: return EEL_MB_C("up");
       case VK_PRIOR: return EEL_MB_C("pgup");
@@ -1992,8 +2348,19 @@ static int eel_lice_key_xlate(int msg, int wParam, int lParam, bool *isAltOut)
         {
           const bool isctrl = !!(GetAsyncKeyState(VK_CONTROL)&0x8000);
           const bool isalt = !!(GetAsyncKeyState(VK_MENU)&0x8000);
+
+#ifdef __APPLE__
+          // SWELL_MacKeyToWindowsKeyEx maps control(FLWIN)+A-Z to 1-26
+          if (wParam > 0 && wParam <= 26 && !(lParam&FVIRTKEY))
+          {
+            *isAltOut=isalt;
+            return wParam;
+          }
+#endif
+
           if(isctrl || isalt)
           {
+
             if (wParam>='a' && wParam<='z') 
             {
               if (isctrl) wParam += 1-'a';
@@ -2009,12 +2376,6 @@ static int eel_lice_key_xlate(int msg, int wParam, int lParam, bool *isAltOut)
               return wParam;
             }
           }
-
-          if (isctrl)
-          {
-            if ((wParam&~0x80) == '[') return 27;
-            if ((wParam&~0x80) == ']') return 29;
-          }
         }
       break;
     }
@@ -2023,7 +2384,10 @@ static int eel_lice_key_xlate(int msg, int wParam, int lParam, bool *isAltOut)
   if(wParam>=32) 
   {
     #ifdef _WIN32
-      if (msg == WM_CHAR) return wParam;
+      if (msg == WM_CHAR)
+      {
+        return (wParam&0xffffff) | ('u'<<24); // windows encodes all wm_chars as 'u'<<24
+      }
     #else
       if (!(GetAsyncKeyState(VK_SHIFT)&0x8000))
       {
@@ -2034,6 +2398,8 @@ static int eel_lice_key_xlate(int msg, int wParam, int lParam, bool *isAltOut)
             wParam += 'a'-'A';
         }
       }
+      if (wParam >= 0x100)
+        return (wParam&0xffffff) | ('u'<<24);
       return wParam;
     #endif
   }      
@@ -2046,8 +2412,10 @@ static LRESULT WINAPI eel_lice_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
 extern "C" 
 {
   void *objc_getClass(const char *p);
+#ifndef _OBJC_OBJC_H_
   void *sel_getUid(const char *p);
-  void *objc_msgSend(void *, void *, ...);
+#endif
+  void objc_msgSend(void);
 };
 #endif
 
@@ -2056,10 +2424,16 @@ HWND eel_lice_state::create_wnd(HWND par, int isChild)
 {
   if (hwnd_standalone) return hwnd_standalone;
 #ifdef _WIN32
-  return CreateWindowEx(0,eel_lice_standalone_classname,"",
+  return CreateWindowEx(WS_EX_ACCEPTFILES,eel_lice_standalone_classname,"",
                         isChild ? (WS_CHILD|WS_TABSTOP) : (WS_POPUP|WS_CAPTION|WS_THICKFRAME|WS_SYSMENU),CW_USEDEFAULT,CW_USEDEFAULT,100,100,par,NULL,eel_lice_hinstance,this);
 #else
-  return SWELL_CreateDialog(NULL,isChild ? NULL : ((const char *)(INT_PTR)0x400001),par,(DLGPROC)eel_lice_wndproc,(LPARAM)this);
+  HWND h = SWELL_CreateDialog(NULL,isChild ? NULL : ((const char *)(INT_PTR)0x400001),par,(DLGPROC)eel_lice_wndproc,(LPARAM)this);
+  if (h)
+  {
+    SWELL_SetClassName(h,eel_lice_standalone_classname);
+    SWELL_EnableMetal(h,1);
+  }
+  return h;
 #endif
 }
 
@@ -2115,13 +2489,36 @@ static EEL_F NSEEL_CGEN_CALL _gfx_init(void *opaque, INT_PTR np, EEL_F **parms)
 #endif
   if (ctx)
   {
-    bool wantShow=false;
+    bool wantShow=false, wantResize=true;
+    int sug_w = np > 1 ? (int)parms[1][0] : 640;
+    int sug_h = np > 2 ? (int)parms[2][0] : 480;
+    if (sug_w <1 && sug_h < 1 && ctx->hwnd_standalone) 
+    {
+      RECT r;
+      GetClientRect(ctx->hwnd_standalone,&r);
+      sug_w = r.right;
+      sug_h = r.bottom;
+    }
+    #ifdef EEL_LICE_WANTDOCK
+    const int pos_offs = 4;
+    #else
+    const int pos_offs = 3;
+    #endif
+
+    if (sug_w < 16) sug_w=16;
+    else if (sug_w > 8192) sug_w=8192;
+    if (sug_h < 16) sug_h=16;
+    else if (sug_h > 8192) sug_h=8192;
+
     if (!ctx->hwnd_standalone)
     {
       #ifdef __APPLE__
-        void *nsapp=objc_msgSend( objc_getClass("NSApplication"), sel_getUid("sharedApplication"));
-        objc_msgSend(nsapp,sel_getUid("setActivationPolicy:"), 0);
-        objc_msgSend(nsapp,sel_getUid("activateIgnoringOtherApps:"), 1);
+        void *(*send_msg)(void *, void *) = (void *(*)(void *, void *))objc_msgSend;
+        void (*send_msg_longparm)(void *, void *, long) = (void (*)(void *, void *, long))objc_msgSend; // long = NSInteger
+
+        void *nsapp=send_msg( objc_getClass("NSApplication"), sel_getUid("sharedApplication"));
+        send_msg_longparm(nsapp,sel_getUid("setActivationPolicy:"), 0);
+        send_msg_longparm(nsapp,sel_getUid("activateIgnoringOtherApps:"), 1);
 
       #endif
 
@@ -2138,20 +2535,6 @@ static EEL_F NSEEL_CGEN_CALL _gfx_init(void *opaque, INT_PTR np, EEL_F **parms)
 
       if (ctx->hwnd_standalone)
       {
-        int sug_w = np > 1 ? (int)parms[1][0] : 640;
-        int sug_h = np > 2 ? (int)parms[2][0] : 480;
-        
-        if (sug_w < 16) sug_w=16;
-        else if (sug_w > 2048) sug_w=2048;
-        if (sug_h < 16) sug_h=16;
-        else if (sug_h > 1600) sug_w=1600;
-
-        #ifdef EEL_LICE_WANTDOCK
-          const int pos_offs = 4;
-        #else
-          const int pos_offs = 3;
-        #endif
-
         int px=0,py=0;
         if (np >= pos_offs+2)
         {
@@ -2188,7 +2571,10 @@ static EEL_F NSEEL_CGEN_CALL _gfx_init(void *opaque, INT_PTR np, EEL_F **parms)
           }
         #endif
       }
+      wantResize=false;
     }
+    if (!ctx->hwnd_standalone) return 0;
+
     if (np>0)
     {
       EEL_STRING_MUTEXLOCK_SCOPE
@@ -2196,12 +2582,41 @@ static EEL_F NSEEL_CGEN_CALL _gfx_init(void *opaque, INT_PTR np, EEL_F **parms)
       #ifdef EEL_STRING_DEBUGOUT
         if (!title) EEL_STRING_DEBUGOUT("gfx_init: invalid string identifier %f",parms[0][0]);
       #endif
-      if (title&&*title) SetWindowText(ctx->hwnd_standalone,title);
+      if (title&&*title)
+      {
+        SetWindowText(ctx->hwnd_standalone,title);
+        wantResize=false; // ignore resize if we're setting title
+      }
     }
-
     if (wantShow)
       ShowWindow(ctx->hwnd_standalone,SW_SHOW);
-    return !!ctx->hwnd_standalone;
+    if (wantResize && np>2 && !(GetWindowLong(ctx->hwnd_standalone,GWL_STYLE)&WS_CHILD))
+    {
+      RECT r1,r2;
+      GetWindowRect(ctx->hwnd_standalone,&r1);
+      GetClientRect(ctx->hwnd_standalone,&r2);
+      const bool do_size = sug_w != r2.right || sug_h != r2.bottom;
+
+      sug_w += (r1.right-r1.left) - r2.right;
+      sug_h += abs(r1.bottom-r1.top) - r2.bottom;
+
+      int px=0,py=0;
+      const bool do_move=(np >= pos_offs+2);
+      if (do_move)
+      {
+        px = (int) floor(parms[pos_offs][0] + 0.5);
+        py = (int) floor(parms[pos_offs+1][0] + 0.5);
+#ifdef EEL_LICE_VALIDATE_RECT_ON_SCREEN
+        RECT r = {px,py,px+sug_w,py+sug_h};
+        EEL_LICE_VALIDATE_RECT_ON_SCREEN(r);
+        px=r.left; py=r.top; sug_w = r.right-r.left; sug_h = r.bottom-r.top;
+#endif
+      }
+      if (do_size || do_move)
+        SetWindowPos(ctx->hwnd_standalone,NULL,px,py,sug_w,sug_h,
+            (do_size ? 0 : SWP_NOSIZE)|(do_move? 0:SWP_NOMOVE)|SWP_NOZORDER|SWP_NOACTIVATE);
+    }
+    return 1;
   }
   return 0;  
 }
@@ -2272,9 +2687,13 @@ LRESULT WINAPI eel_lice_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 #else
         eel_lice_state *ctx=(eel_lice_state*)lParam;
         SetWindowLongPtr(hwnd,GWLP_USERDATA,lParam);
+        SetWindowLong(hwnd,GWL_EXSTYLE, GetWindowLong(hwnd,GWL_EXSTYLE) | WS_EX_ACCEPTFILES);
 #endif
         ctx->m_kb_queue_valid=0;
         ctx->hwnd_standalone=hwnd;
+#if !defined(_WIN32) && !defined(__APPLE__)
+        SetProp(hwnd,"SWELL_IME_ENABLE",(HANDLE)(INT_PTR)1);
+#endif
       }
     return 0;
 #ifndef _WIN32
@@ -2303,21 +2722,16 @@ LRESULT WINAPI eel_lice_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
     case WM_SETCURSOR:
     {
       eel_lice_state *ctx=(eel_lice_state*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
-      if (ctx && ctx->m_cursor_resid > 0)
+      if (ctx && ctx->m_cursor)
       {
         POINT p;
         GetCursorPos(&p);
         ScreenToClient(hwnd, &p);
         RECT r;
         GetClientRect(hwnd, &r);
-        if (p.x >= 0 && p.x < r.right && p.y >= 0 && p.y < r.bottom)
+        if (PtInRect(&r,p))
         {
-#ifdef EEL_LICE_LOADTHEMECURSOR
-          if (ctx->m_cursor_name[0]) 
-            SetCursor(EEL_LICE_LOADTHEMECURSOR(ctx->m_cursor_resid, ctx->m_cursor_name));
-          else
-#endif
-            SetCursor(LoadCursor(NULL, MAKEINTRESOURCE(ctx->m_cursor_resid)));
+          SetCursor(ctx->m_cursor);
           return TRUE;
         }
       }
@@ -2366,6 +2780,42 @@ LRESULT WINAPI eel_lice_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         return 0;
       }
     break;
+    case WM_USER+1001:
+      if (wParam == 0xdddd && lParam)
+      {
+        eel_lice_state *ctx=(eel_lice_state*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
+        if (ctx)
+        {
+          ctx->m_ddrop_files.Empty(true,free);
+          const char *r = (const char *)lParam;
+          while (*r)
+          {
+            ctx->m_ddrop_files.Add(strdup(r));
+            r += strlen(r)+1;
+          }
+        }
+      }
+    return 0;
+    case WM_DROPFILES:
+      {
+        eel_lice_state *ctx=(eel_lice_state*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
+        if (ctx && wParam)
+        {
+          ctx->m_ddrop_files.Empty(true,free);
+
+          HDROP hDrop = (HDROP) wParam;
+          const int n=DragQueryFile(hDrop,-1,NULL,0);
+          for (int x=0;x<n;x++)
+          {
+            char buf[4096];
+            buf[0]=0;
+            DragQueryFile(hDrop,x,buf,sizeof(buf));
+            if (buf[0]) ctx->m_ddrop_files.Add(strdup(buf));
+          }
+          DragFinish(hDrop);
+        }
+      }
+    return 0;
     case WM_MOUSEHWHEEL:   
     case WM_MOUSEWHEEL:
       {
@@ -2386,17 +2836,32 @@ LRESULT WINAPI eel_lice_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
     case WM_CHAR:
       {
         eel_lice_state *ctx=(eel_lice_state*)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+#ifdef __APPLE__
+        {
+          int f=0;
+          wParam = SWELL_MacKeyToWindowsKeyEx(NULL,&f,1);
+          lParam=f;
+        }
+#endif
 
         bool hadAltAdj=false;
         int a=eel_lice_key_xlate(uMsg,(int)wParam,(int)lParam, &hadAltAdj);
+        if (a == -1) return 0;
 #ifdef _WIN32
-        if (!a && (uMsg == WM_KEYUP || uMsg == WM_SYSKEYUP) && wParam >= 'A' && wParam <= 'Z') a=(int)wParam + 'a' - 'A';
+        if (!a && (uMsg == WM_KEYUP || uMsg == WM_SYSKEYUP))
+        {
+          // will not end up in queue, just for state tracking
+          if (wParam >= 'A' && wParam <= 'Z') a=(int)wParam + 'a' - 'A';
+          else a = (int)MapVirtualKey((UINT)wParam,2/*MAPVK_VK_TO_CHAR*/);
+        }
 #endif
         const int mask = hadAltAdj ? ~256 : ~0;
 
         if (a & mask)
         {
           int a_no_alt = (a&mask);
+          if (a_no_alt >= ('u'<<24) && a_no_alt < ('v'<<24))
+            a_no_alt &= 0xffffff;
           const int lowera = a_no_alt >= 1 && a_no_alt < 27 ? (a_no_alt+'a'-1) : a_no_alt >= 'A' && a_no_alt <= 'Z' ? a_no_alt+'a'-'A' : a_no_alt;
 
           int *st = ctx->hwnd_standalone_kb_state;
@@ -2420,7 +2885,11 @@ LRESULT WINAPI eel_lice_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
           }
         }
 
-        if (a && uMsg != WM_KEYUP)
+        if (a && uMsg != WM_KEYUP
+#ifdef _WIN32
+            && uMsg != WM_SYSKEYUP
+#endif
+            )
         {
           // add to queue
           const int qsize = sizeof(ctx->m_kb_queue)/sizeof(ctx->m_kb_queue[0]);
@@ -2430,6 +2899,7 @@ LRESULT WINAPI eel_lice_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             ctx->m_kb_queue_pos++;
           }
           ctx->m_kb_queue[(ctx->m_kb_queue_pos + ctx->m_kb_queue_valid++) & (qsize-1)] = a;
+          if (ctx->m_last_menu_cnt && (GetTickCount()-ctx->m_last_menu_time)>250) ctx->m_last_menu_cnt = 0;
         }
 
       }
@@ -2459,9 +2929,10 @@ LRESULT WINAPI eel_lice_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
           if (GetAsyncKeyState(VK_CONTROL)&0x8000) f|=4;
           if (GetAsyncKeyState(VK_SHIFT)&0x8000) f|=8;
           if (GetAsyncKeyState(VK_MENU)&0x8000) f|=16;
-          if (GetAsyncKeyState(VK_LWIN)&0x8000) f|=32;
+          if ((GetAsyncKeyState(VK_LWIN)&0x8000) || (GetAsyncKeyState(VK_RWIN)&0x8000)) f|=32;
 
           ctx->m_has_cap|=f;
+          if (ctx->m_last_menu_cnt && (GetTickCount()-ctx->m_last_menu_time)>250) ctx->m_last_menu_cnt = 0;
         }
       }
     }
@@ -2480,6 +2951,7 @@ LRESULT WINAPI eel_lice_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
         else 
         {
+          if (ctx->m_last_menu_cnt && (GetTickCount()-ctx->m_last_menu_time)>250) ctx->m_last_menu_cnt = 0;
           if (uMsg == WM_LBUTTONUP) ctx->m_has_cap &= ~0x10000;
           else if (uMsg == WM_RBUTTONUP) ctx->m_has_cap &= ~0x20000;
           else if (uMsg == WM_MBUTTONUP) ctx->m_has_cap &= ~0x40000;
@@ -2495,6 +2967,19 @@ LRESULT WINAPI eel_lice_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 #ifdef _WIN32
     case WM_GETDLGCODE:
       if (GetWindowLong(hwnd,GWL_STYLE)&WS_CHILD) return DLGC_WANTALLKEYS;
+    break;
+    case 0x02E0: //WM_DPICHANGED
+      if (!(GetWindowLong(hwnd,GWL_STYLE)&WS_CHILD))
+      {
+        RECT *prcNewWindow = (RECT*)lParam;
+        SetWindowPos(hwnd,
+          NULL,
+          prcNewWindow ->left,
+          prcNewWindow ->top,
+          prcNewWindow->right - prcNewWindow->left,
+          prcNewWindow->bottom - prcNewWindow->top,
+          SWP_NOZORDER | SWP_NOACTIVATE);
+      }
     break;
 #endif
     case WM_SIZE:
@@ -2547,23 +3032,44 @@ LRESULT WINAPI eel_lice_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
       }
     return 0;
+    case WM_GETMINMAXINFO:
+    {
+      LPMINMAXINFO p=(LPMINMAXINFO)lParam;
+      if (p->ptMinTrackSize.x > 10) p->ptMinTrackSize.x = 10;
+      if (p->ptMinTrackSize.y > 10) p->ptMinTrackSize.y = 10;
+    }
+    return 0;
   }
 
+#ifdef _WIN32
+  return DefWindowProcW(hwnd,uMsg,wParam,lParam);
+#else
   return DefWindowProc(hwnd,uMsg,wParam,lParam);
+#endif
 }
 
 
 
 void eel_lice_register_standalone(HINSTANCE hInstance, const char *classname, HWND hwndPar, HICON icon)
 {
+  eel_lice_standalone_classname=classname && *classname ? classname : "EEL_LICE_gfx_standalone";
 #ifdef _WIN32
   static bool reg;
   if (!reg)
   {
     eel_lice_hinstance=hInstance;
-    eel_lice_standalone_classname=classname && *classname ? classname : "EEL_LICE_gfx_standalone";
-    WNDCLASS wc={CS_DBLCLKS,eel_lice_wndproc,0,0,hInstance,icon,LoadCursor(NULL,IDC_ARROW), NULL, NULL,eel_lice_standalone_classname};
-    RegisterClass(&wc);
+    WCHAR tmp[256];
+    int x = 0;
+    while (eel_lice_standalone_classname[x])
+    {
+      if (WDL_NOT_NORMALLY(x == 255)) break;
+      tmp[x] = eel_lice_standalone_classname[x];
+      x++;
+    }
+    tmp[x]=0;
+
+    WNDCLASSW wc={CS_DBLCLKS,eel_lice_wndproc,0,0,hInstance,icon,LoadCursor(NULL,IDC_ARROW), NULL, NULL,tmp};
+    RegisterClassW(&wc);
     reg = true;
   }
 #endif
@@ -2586,7 +3092,7 @@ void eel_lice_register_standalone(HINSTANCE hInstance, const char *classname, HW
   NSEEL_addfunc_retptr("gfx_update",1,NSEEL_PProc_THIS,&_gfx_update);
 #endif
 
-  NSEEL_addfunc_retval("gfx_getchar",1,NSEEL_PProc_THIS,&_gfx_getchar);
+  NSEEL_addfunc_varparm("gfx_getchar",1,NSEEL_PProc_THIS,&_gfx_getchar);
 #endif
 }
 
@@ -2599,7 +3105,7 @@ void eel_lice_register_standalone(HINSTANCE hInstance, const char *classname, HW
 
 
 #ifdef DYNAMIC_LICE
-static void eel_lice_initfuncs(void *(*getFunc)(const char *name))
+static WDL_STATICFUNC_UNUSED void eel_lice_initfuncs(void *(*getFunc)(const char *name))
 {
   if (!getFunc) return;
 
@@ -2640,7 +3146,6 @@ static void eel_lice_initfuncs(void *(*getFunc)(const char *name))
   *(void **)&LICE__SetFromHFont = getFunc("LICE__SetFromHFont2");
 
   *(void **)&LICE__SetTextColor = getFunc("LICE__SetTextColor");    
-  *(void **)&LICE__SetBkColor = getFunc("LICE__SetBkColor");    
   *(void **)&LICE__SetTextCombineMode = getFunc("LICE__SetTextCombineMode");    
   *(void **)&LICE__DrawText = getFunc("LICE__DrawText");    
 }
@@ -2661,9 +3166,9 @@ static const char *eel_lice_function_reference =
 #ifdef EEL_LICE_WANT_STANDALONE
 #ifndef EEL_LICE_STANDALONE_NOINITQUIT
 #ifdef EEL_LICE_WANTDOCK
-  "gfx_init\t\"name\"[,width,height,dockstate,xpos,ypos]\tInitializes the graphics window with title name. Suggested width and height can be specified.\n\n"
+  "gfx_init\t\"name\"[,width,height,dockstate,xpos,ypos]\tInitializes the graphics window with title name. Suggested width and height can be specified. If window is already open, a non-empty name will re-title window, or an empty title will resize window. \n\n"
 #else
-  "gfx_init\t\"name\"[,width,height,xpos,ypos]\tInitializes the graphics window with title name. Suggested width and height can be specified.\n\n"
+  "gfx_init\t\"name\"[,width,height,xpos,ypos]\tInitializes the graphics window with title name. Suggested width and height can be specified. If window is already open, a non-empty name will re-title window, or an empty title will resize window.\n\n"
 #endif
   "Once the graphics window is open, gfx_update() should be called periodically. \0"
   "gfx_quit\t\tCloses the graphics window.\0"
@@ -2677,36 +3182,39 @@ static const char *eel_lice_function_reference =
 #endif
   "gfx_aaaaa\t\t"
   "The following global variables are special and will be used by the graphics system:\n\n\3"
-  "\4gfx_r, gfx_g, gfx_b, gfx_a - These represent the current red, green, blue, and alpha components used by drawing operations (0.0..1.0). \n"
-  "\4gfx_w, gfx_h - These are set to the current width and height of the UI framebuffer. \n"
-  "\4gfx_x, gfx_y - These set the \"current\" graphics position in x,y. You can set these yourselves, and many of the drawing functions update them as well. \n"
-  "\4gfx_mode - Set to 0 for default options. Add 1.0 for additive blend mode (if you wish to do subtractive, set gfx_a to negative and use gfx_mode as additive). Add 2.0 to disable source alpha for gfx_blit(). Add 4.0 to disable filtering for gfx_blit(). \n"
-  "\4gfx_clear - If set to a value greater than -1.0, this will result in the framebuffer being cleared to that color. the color for this one is packed RGB (0..255), i.e. red+green*256+blue*65536. The default is 0 (black). \n"
-  "\4gfx_dest - Defaults to -1, set to 0.." EEL_LICE_DOC_MAXHANDLE " to have drawing operations go to an offscreen buffer (or loaded image).\n"
-  "\4gfx_texth - Set to the height of a line of text in the current font. Do not modify this variable.\n"
-  "\4gfx_ext_retina - If set to 1.0 on initialization, will be updated to 2.0 if high resolution display is supported, and if so gfx_w/gfx_h/etc will be doubled.\n"
-  "\4mouse_x, mouse_y - mouse_x and mouse_y are set to the coordinates of the mouse relative to the graphics window.\n"
-  "\4mouse_wheel, mouse_hwheel - mouse wheel (and horizontal wheel) positions. These will change typically by 120 or a multiple thereof, the caller should clear the state to 0 after reading it."
-  "\4mouse_cap is a bitfield of mouse and keyboard modifier state.\3"
+  // we depend on the formatting here -- following gfx_aaaaa, search for \4[gfx_*|mouse_*]- for syntax highlight etc
+  "\4gfx_r - current red component (0..1) used by drawing operations.\n"
+  "\4gfx_g - current green component (0..1) used by drawing operations.\n"
+  "\4gfx_b - current blue component (0..1) used by drawing operations.\n"
+  "\4gfx_a2 - current alpha component (0..1) used by drawing operations when writing solid colors (normally ignored but useful when creating transparent images).\n"
+  "\4gfx_a - alpha for drawing (1=normal).\n"
+  "\4gfx_mode - blend mode for drawing. Set mode to 0 for default options. Add 1.0 for additive blend mode (if you wish to do subtractive, set gfx_a to negative and use gfx_mode as additive). Add 2.0 to disable source alpha for gfx_blit(). Add 4.0 to disable filtering for gfx_blit(). \n"
+  "\4gfx_w - width of the UI framebuffer. \n"
+  "\4gfx_h - height of the UI framebuffer. \n"
+  "\4gfx_x - current graphics position X. Some drawing functions use as start position and update. \n"
+  "\4gfx_y - current graphics position Y. Some drawing functions use as start position and update. \n"
+  "\4gfx_clear - if greater than -1.0, framebuffer will be cleared to that color. the color for this one is packed RGB (0..255), i.e. red+green*256+blue*65536. The default is 0 (black). \n"
+  "\4gfx_dest - destination for drawing operations, -1 is main framebuffer, set to 0.." EEL_LICE_DOC_MAXHANDLE " to have drawing operations go to an offscreen buffer (or loaded image).\n"
+  "\4gfx_texth - the (READ-ONLY) height of a line of text in the current font. Do not modify this variable.\n"
+  "\4gfx_ext_retina - to support hidpi/retina, callers should set to 1.0 on initialization, this value will be updated to value greater than 1.0 (such as 2.0) if retina/hidpi. On macOS gfx_w/gfx_h/etc will be doubled, but on other systems gfx_w/gfx_h will remain the same and gfx_ext_retina is a scaling hint for drawing.\n"
+  "\4mouse_x - current X coordinate of the mouse relative to the graphics window.\n"
+  "\4mouse_y - current Y coordinate of the mouse relative to the graphics window.\n"
+  "\4mouse_wheel - wheel position, will change typically by 120 or a multiple thereof, the caller should clear the state to 0 after reading it.\n"
+  "\4mouse_hwheel - horizontal wheel positions, will change typically by 120 or a multiple thereof, the caller should clear the state to 0 after reading it.\n"
+  "\4mouse_cap - a bitfield of mouse and keyboard modifier state. Note that a script must call gfx_getchar() at least once in order to get modifier state when the mouse is not captured by the window. Bitfield bits:\3"
     "\4" "1: left mouse button\n"
     "\4" "2: right mouse button\n"
-#ifdef __APPLE__
-    "\4" "4: Command key\n"
+    "\4" "4: Control (Windows) or Command (macOS) key\n"
     "\4" "8: Shift key\n"
-    "\4" "16: Option key\n"
-    "\4" "32: Control key\n"
-#else
-    "\4" "4: Control key\n"
-    "\4" "8: Shift key\n"
-    "\4" "16: Alt key\n"
-    "\4" "32: Windows key\n"
-#endif
+    "\4" "16: Alt (Windows) or Option (macOS) key\n"
+    "\4" "32: Windows (Windows) or Control (macOS) key\n"
     "\4" "64: middle mouse button\n"
+    "\4" "65536: if set by script during mouse capture, hides cursor and virtualizes mouse position\n"
   "\2"
   "\2\0"
 
-"gfx_getchar\t[char]\tIf char is 0 or omitted, returns a character from the keyboard queue, or 0 if no character is available, or -1 if the graphics window is not open. "
-     "If char is specified and nonzero, that character's status will be checked, and the function will return greater than 0 if it is pressed.\n\n"
+"gfx_getchar\t[char, unichar]\tIf char is 0 or omitted, returns a character from the keyboard queue, or 0 if no character is available, or -1 if the graphics window is not open. "
+     "If char is specified and nonzero, that character's status will be checked, and the function will return greater than 0 if it is pressed. Note that calling gfx_getchar() at least once causes mouse_cap to reflect keyboard modifiers even when the mouse is not captured.\n\n"
      "Common values are standard ASCII, such as 'a', 'A', '=' and '1', but for many keys multi-byte values are used, including 'home', 'up', 'down', 'left', 'rght', 'f1'.. 'f12', 'pgup', 'pgdn', 'ins', and 'del'. \n\n"
      "Modified and special keys can also be returned, including:\3\n"
      "\4Ctrl/Cmd+A..Ctrl+Z as 1..26\n"
@@ -2715,6 +3223,8 @@ static const char *eel_lice_function_reference =
      "\4" "27 for ESC\n"
      "\4" "13 for Enter\n"
      "\4' ' for space\n"
+     "\4" "65536 for query of special flags, returns: &1 (supported), &2=window has focus, &4=window is visible, &8=mouse click would hit window. 65537 queries special flags but does not do the mouse click hit testing (faster).\n"
+     "\4If unichar is specified, it will be set to the unicode value of the key if available (and the return value may be the unicode value or a raw key value as described above, depending). If unichar is not specified, unicode codepoints greater than 255 will be returned as 'u'<<24 + value\n"
      "\2\0"
     
   "gfx_showmenu\t\"str\"\tShows a popup menu at gfx_x,gfx_y. str is a list of fields separated by | characters. "
@@ -2728,7 +3238,7 @@ static const char *eel_lice_function_reference =
     "gfx_showmenu(\"first item, followed by separator||!second item, checked|>third item which spawns a submenu|#first item in submenu, grayed out|<second and last item in submenu|fourth item in top menu\")\0"  
   
 #ifdef EEL_LICE_LOADTHEMECURSOR
-  "gfx_setcursor\tresource_id,custom_cursor_name\tSets the mouse cursor. resource_id is a value like 32512 (for an arrow cursor), custom_cursor_name is a string description (such as \"arrow\") that will be override the resource_id, if available. In either case resource_id should be nonzero.\0"
+  "gfx_setcursor\tresource_id,custom_cursor_name\tSets the mouse cursor to resource_id and/or custom_cursor_name. \0" // REAPER has extended help elsewhere
 #else
   "gfx_setcursor\tresource_id\tSets the mouse cursor. resource_id is a value like 32512 (for an arrow cursor).\0"
 #endif
@@ -2748,23 +3258,27 @@ static const char *eel_lice_function_reference =
     "\4flags&8: bottom justify\n"
     "\4flags&256: ignore right/bottom, otherwise text is clipped to (gfx_x, gfx_y, right, bottom)\0"
   "gfx_measurestr\t\"str\",&w,&h\tMeasures the drawing dimensions of a string with the current font (as set by gfx_setfont). \0"
-  "gfx_measurechar\tcharacter,&w,&h\tMeasures the drawing dimensions of a character with the current font (as set by gfx_setfont). \0"
+  "gfx_measurechar\tcodepoint,&w,&h\tMeasures the drawing dimensions of a character (for example, ascii code point 97 is 'a') with the current font (as set by gfx_setfont).\0"
   "gfx_setfont\tidx[,\"fontface\", sz, flags]\tCan select a font and optionally configure it. idx=0 for default bitmapped font, no configuration is possible for this font. idx=1..16 for a configurable font, specify fontface such as \"Arial\", sz of 8-100, and optionally specify flags, which is a multibyte character, which can include 'i' for italics, 'u' for underline, or 'b' for bold. These flags may or may not be supported depending on the font and OS. After calling gfx_setfont(), gfx_texth may be updated to reflect the new average line height.\0"
-  "gfx_getfont\t[#str]\tReturns current font index. If a string is passed, it will receive the actual font face used by this font, if available.\0"
+  "gfx_getfont\t[#str, ascent, descent, internal_leading]\tReturns current font index. If a string is passed, it will receive the actual font face used by this font, if available.\0"
   "gfx_printf\t\"format\"[, ...]\tFormats and draws a string at gfx_x, gfx_y, and updates gfx_x/gfx_y accordingly (the latter only if the formatted string contains newline). For more information on format strings, see sprintf()\0"
   "gfx_blurto\tx,y\tBlurs the region of the screen between gfx_x,gfx_y and x,y, and updates gfx_x,gfx_y to x,y.\0"
-  "gfx_blit\tsource,scale,rotation\tIf three parameters are specified, copies the entirity of the source bitmap to gfx_x,gfx_y using current opacity and copy mode (set with gfx_a, gfx_mode). You can specify scale (1.0 is unscaled) and rotation (0.0 is not rotated, angles are in radians).\nFor the \"source\" parameter specify -1 to use the main framebuffer as source, or an image index (see gfx_loadimg()).\0"
-  "gfx_blit\tsource, scale, rotation[, srcx, srcy, srcw, srch, destx, desty, destw, desth, rotxoffs, rotyoffs]\t"
-                   "srcx/srcy/srcw/srch specify the source rectangle (if omitted srcw/srch default to image size), destx/desty/destw/desth specify dest rectangle (if not specified, these will default to reasonable defaults -- destw/desth default to srcw/srch * scale). \0"
+  "gfx_blit\tsource[, scale, rotation, srcx, srcy, srcw, srch, destx, desty, destw, desth, rotxoffs, rotyoffs]\t"
+      "Copies from source (-1 = main framebuffer, or an image from gfx_loadimg() etc), using current opacity and copy mode (set with gfx_a, gfx_mode).\n"
+      "If destx/desty are not specified, gfx_x/gfx_y will be used as the destination position.\n"
+      "scale (1.0 is unscaled) will be used only if destw/desth are not specified.\n"
+      "rotation is an angle in radians\n"
+      "srcx/srcy/srcw/srch specify the source rectangle (if omitted srcw/srch default to image size)\n"
+      "destx/desty/destw/desth specify destination rectangle (if not specified destw/desth default to srcw/srch * scale). \0"
   "gfx_blitext\tsource,coordinatelist,rotation\tDeprecated, use gfx_blit instead.\0"
   "gfx_getimgdim\timage,w,h\tRetreives the dimensions of image (representing a filename: index number) into w and h. Sets these values to 0 if an image failed loading (or if the filename index is invalid).\0"
-  "gfx_setimgdim\timage,w,h\tResize image referenced by index 0.." EEL_LICE_DOC_MAXHANDLE ", width and height must be 0-2048. The contents of the image will be undefined after the resize.\0"
+  "gfx_setimgdim\timage,w,h\tResize image referenced by index 0.." EEL_LICE_DOC_MAXHANDLE ", width and height must be 0-8192. The contents of the image will be undefined after the resize.\0"
   "gfx_loadimg\timage,\"filename\"\tLoad image from filename into slot 0.." EEL_LICE_DOC_MAXHANDLE " specified by image. Returns the image index if success, otherwise -1 if failure. The image will be resized to the dimensions of the image file. \0"
   "gfx_gradrect\tx,y,w,h, r,g,b,a[, drdx, dgdx, dbdx, dadx, drdy, dgdy, dbdy, dady]\tFills a gradient rectangle with the color and alpha specified. drdx-dadx reflect the adjustment (per-pixel) applied for each pixel moved to the right, drdy-dady are the adjustment applied for each pixel moved toward the bottom. Normally drdx=adjustamount/w, drdy=adjustamount/h, etc.\0"
   "gfx_muladdrect\tx,y,w,h,mul_r,mul_g,mul_b[,mul_a,add_r,add_g,add_b,add_a]\tMultiplies each pixel by mul_* and adds add_*, and updates in-place. Useful for changing brightness/contrast, or other effects.\0"
-  "gfx_deltablit\tsrcimg,srcx,srcy,srcw,srch,destx,desty,destw,desth,dsdx,dtdx,dsdy,dtdy,dsdxdy,dtdxdy\tBlits from srcimg(srcx,srcy,srcw,srch) "
+  "gfx_deltablit\tsrcimg,srcs,srct,srcw,srch,destx,desty,destw,desth,dsdx,dtdx,dsdy,dtdy,dsdxdy,dtdxdy[,usecliprect=1]\tBlits from srcimg(srcx,srcy,srcw,srch) "
       "to destination (destx,desty,destw,desth). Source texture coordinates are s/t, dsdx represents the change in s coordinate for each x pixel"
-      ", dtdy represents the change in t coordinate for each y pixel, etc. dsdxdy represents the change in dsdx for each line. \0"
+      ", dtdy represents the change in t coordinate for each y pixel, etc. dsdxdy represents the change in dsdx for each line. If usecliprect is specified and 0, then srcw/srch are ignored.\0"
   "gfx_transformblit\tsrcimg,destx,desty,destw,desth,div_w,div_h,table\tBlits to destination at (destx,desty), size (destw,desth). "
       "div_w and div_h should be 2..64, and table should point to a table of 2*div_w*div_h values (this table must not cross a "
       "65536 item boundary). Each pair in the table represents a S,T coordinate in the source image, and the table is treated as "
@@ -2773,7 +3287,8 @@ static const char *eel_lice_function_reference =
   "gfx_triangle\tx1,y1,x2,y2,x3,y3[x4,y4...]\tDraws a filled triangle, or any convex polygon. \0"
   "gfx_roundrect\tx,y,w,h,radius[,antialias]\tDraws a rectangle with rounded corners. \0"
   "gfx_arc\tx,y,r,ang1,ang2[,antialias]\tDraws an arc of the circle centered at x,y, with ang1/ang2 being specified in radians.\0"
-  "gfx_set\tr[,g,b,a,mode,dest]\tSets gfx_r/gfx_g/gfx_b/gfx_a/gfx_mode, sets gfx_dest if final parameter specified\0"
+  "gfx_set\tr[,g,b,a,mode,dest,a2]\tSets gfx_r/gfx_g/gfx_b/gfx_a/gfx_mode/gfx_a2, sets gfx_dest if final parameter specified\0"
+  "gfx_getdropfile\tidx[,#str]\tEnumerates any drag/dropped files. call gfx_dropfile(-1) to clear the list when finished. Returns 1 if idx is valid, 0 if idx is out of range.\0"
 
 #ifdef EEL_LICE_WANT_STANDALONE
 #ifndef EEL_LICE_STANDALONE_NOINITQUIT

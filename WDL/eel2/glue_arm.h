@@ -18,6 +18,32 @@
 
 // d0 is return value?
 
+
+#define GLUE_HAS_FPREG2 1
+
+static const unsigned int GLUE_COPY_FPSTACK_TO_FPREG2[] = {
+  0xeeb01b40  // fcpyd d1, d0
+};
+
+static unsigned int GLUE_POP_STACK_TO_FPREG2[] = {
+     0xed9d1b00,//  vldr d1, [sp]
+     0xe28dd008,//  add sp, sp, #8
+};
+
+#define GLUE_MAX_SPILL_REGS 8
+#define GLUE_SAVE_TO_SPILL_SIZE(x) (4)
+#define GLUE_RESTORE_SPILL_TO_FPREG2_SIZE(x) (4)
+
+static void GLUE_RESTORE_SPILL_TO_FPREG2(void *b, int ws)
+{
+  *(unsigned int *)b = 0xeeb01b48 + ws; // fcpyd d1, d8+ws
+}
+static void GLUE_SAVE_TO_SPILL(void *b, int ws)
+{
+  *(unsigned int *)b = 0xeeb08b40 + (ws<<12); // fcpyd d8+ws, d0
+}
+
+
 #define GLUE_MAX_FPSTACK_SIZE 0 // no stack support
 #define GLUE_MAX_JMPSIZE ((1<<25) - 1024) // maximum relative jump size
 
@@ -40,11 +66,12 @@ static const unsigned int GLUE_JMP_IF_P1_NZ[]=
   0x1A000000,  // branch if Z clear
 };
 
+#define GLUE_MOV_PX_DIRECTVALUE_TOFPREG2_SIZE 12 // wr=-2, sets d1
 #define GLUE_MOV_PX_DIRECTVALUE_SIZE 8
-static void GLUE_MOV_PX_DIRECTVALUE_GEN(void *b, INT_PTR v, unsigned int wv) 
-{   
+static void GLUE_MOV_PX_DIRECTVALUE_GEN(void *b, INT_PTR v, int wv)
+{
   // requires ARMv6thumb2 or later
-  const unsigned int reg_add = wv << 12;
+  const unsigned int reg_add = wdl_max(wv,0) << 12;
   static const unsigned int tab[2] = {
     0xe3000000, // movw r0, #0000
     0xe3400000, // movt r0, #0000
@@ -53,6 +80,7 @@ static void GLUE_MOV_PX_DIRECTVALUE_GEN(void *b, INT_PTR v, unsigned int wv)
   unsigned int *p=(unsigned int *)b;
   p[0] = tab[0] | reg_add | (v&0xfff) | ((v&0xf000)<<4);
   p[1] = tab[1] | reg_add | ((v>>16)&0xfff) | ((v&0xf0000000)>>12);
+  if (wv == -2) p[2] = 0xed901b00; // fldd d1, [r0]
 }
 
 const static unsigned int GLUE_FUNC_ENTER[1] = { 0xe92d4010 }; // push {r4, lr} 
@@ -71,11 +99,35 @@ static int GLUE_RESET_WTP(unsigned char *out, void *ptr)
 
 const static unsigned int GLUE_PUSH_P1[1]={ 0xe52d0008 }; // push {r0}, aligned to 8
 
-#define GLUE_STORE_P1_TO_STACK_AT_OFFS_SIZE 4
+
+static int arm_encode_constforalu(int amt)
+{
+  int nrot = 16;
+  while (amt >= 0x100 && nrot > 1)
+  {
+    // ARM encodes integers for ALU operations as rotated right by third nibble*2
+    amt = (amt + 3)>>2;
+    nrot--;
+  }
+  return ((nrot&15) << 8) | amt;
+}
+
+
+#define GLUE_STORE_P1_TO_STACK_AT_OFFS_SIZE(x) ((x)>=4096 ? 8 : 4)
 static void GLUE_STORE_P1_TO_STACK_AT_OFFS(void *b, int offs)
 {
-  // str r0, [sp, #offs]
-  *(unsigned int *)b = 0xe58d0000 + offs;
+  if (offs >= 4096)
+  {
+    // add r2, sp, (offs&~4095)
+    *(unsigned int *)b = 0xe28d2000 | arm_encode_constforalu(offs&~4095);
+    // str r0, [r2, offs&4095]
+    ((unsigned int *)b)[1] = 0xe5820000 + (offs&4095);
+  }
+  else
+  {
+    // str r0, [sp, #offs]
+    *(unsigned int *)b = 0xe58d0000 + offs;
+  }
 }
 
 #define GLUE_MOVE_PX_STACKPTR_SIZE 4
@@ -88,8 +140,13 @@ static void GLUE_MOVE_PX_STACKPTR_GEN(void *b, int wv)
 #define GLUE_MOVE_STACK_SIZE 4
 static void GLUE_MOVE_STACK(void *b, int amt)
 {
-  if (amt>=0) *(unsigned int*)b = 0xe28dd000 | amt;
-  else *(unsigned int*)b = 0xe24dd000 | (- amt);
+  unsigned int instr = 0xe28dd000;
+  if (amt < 0) 
+  {
+    instr = 0xe24dd000;
+    amt=-amt;
+  }
+  *(unsigned int*)b = instr | arm_encode_constforalu(amt);
 }
 
 #define GLUE_POP_PX_SIZE 4
@@ -141,11 +198,17 @@ static int GLUE_COPY_VALUE_AT_P1_TO_PTR(unsigned char *buf, void *destptr)
 
 
 #ifndef _MSC_VER
-static void GLUE_CALL_CODE(INT_PTR bp, INT_PTR cp, INT_PTR rt) 
-{
- //fwrite((void *)cp,4,20,stdout);
- //return;
-  static const double consttab[] = { 
+#define GLUE_CALL_CODE(bp, cp, rt) do { \
+  unsigned int f; \
+  if (!(h->compile_flags&NSEEL_CODE_COMPILE_FLAG_NOFPSTATE) && \
+      !((f=glue_getscr())&(1<<24))) {  \
+    glue_setscr(f|(1<<24)); \
+    eel_callcode32(bp, cp, rt); \
+    glue_setscr(f); \
+  } else eel_callcode32(bp, cp, rt);\
+  } while(0)
+
+static const double __consttab[] = { 
     NSEEL_CLOSEFACTOR, 
     0.0,
     1.0,
@@ -153,7 +216,10 @@ static void GLUE_CALL_CODE(INT_PTR bp, INT_PTR cp, INT_PTR rt)
     -0.5, // for invsqrt
     1.5,
   };
-  __asm__(
+
+static void eel_callcode32(INT_PTR bp, INT_PTR cp, INT_PTR rt) 
+{
+  __asm__ volatile(
           "mov r7, %2\n"
           "mov r6, %3\n"
           "mov r8, %1\n"
@@ -164,8 +230,9 @@ static void GLUE_CALL_CODE(INT_PTR bp, INT_PTR cp, INT_PTR rt)
           "blx r0\n"
           "pop {r1, lr}\n"
           "mov sp, r1\n"
-            ::"r" (cp), "r" (bp), "r" (rt), "r" (consttab) : 
-             "r5", "r6", "r7", "r8", "r10");
+            ::"r" (cp), "r" (bp), "r" (rt), "r" (__consttab) : 
+             "r5", "r6", "r7", "r8", "r10", 
+             "d8","d9","d10","d11","d12","d13","d14","d15");
 };
 #endif
 
@@ -225,18 +292,11 @@ static void GLUE_POP_FPSTACK_TO_WTP_TO_PX(unsigned char *buf, int wv)
   memcpy(buf + GLUE_SET_PX_FROM_WTP_SIZE,GLUE_POP_FPSTACK_TO_WTP,sizeof(GLUE_POP_FPSTACK_TO_WTP));
 };
 
-static unsigned int GLUE_POP_STACK_TO_FPSTACK[2] = 
-{ 
-  0xed9d0b00, // fldd d0, [sp]
-  0xe28dd008, // add sp, sp, #8
-};
-
-
 static const unsigned int GLUE_SET_P1_Z[] =  { 0xe3a00000 }; // mov r0, #0
 static const unsigned int GLUE_SET_P1_NZ[] = { 0xe3a00001 }; // mov r0, #1
 
 
-static void *GLUE_realAddress(void *fn, void *fn_e, int *size)
+static void *GLUE_realAddress(void *fn, int *size)
 {
   static const unsigned int sig[3] = { 0xe1a00000, 0xe1a01001, 0xe1a02002 };
   unsigned char *p = (unsigned char *)fn;
@@ -248,6 +308,27 @@ static void *GLUE_realAddress(void *fn, void *fn_e, int *size)
   while (memcmp(p,sig,sizeof(sig))) p+=4;
   *size = p - (unsigned char *)fn;
   return fn;
+}
+
+static unsigned int __attribute__((unused)) glue_getscr()
+{
+  unsigned int rv;
+  asm volatile ( "fmrx %0, fpscr" : "=r" (rv));
+  return rv;
+}
+static void  __attribute__((unused)) glue_setscr(unsigned int v)
+{
+  asm volatile ( "fmxr fpscr, %0" :: "r"(v));
+}
+
+void eel_enterfp(int s[2]) 
+{
+  s[0] = glue_getscr();
+  glue_setscr(s[0] | (1<<24)); // could also do 3<<22 for RTZ
+}
+void eel_leavefp(int s[2]) 
+{
+  glue_setscr(s[0]);
 }
 
 

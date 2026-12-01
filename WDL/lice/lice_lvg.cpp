@@ -1,3 +1,6 @@
+#ifndef WDL_NO_DEFINE_MINMAX
+#define WDL_NO_DEFINE_MINMAX
+#endif
 #include "lice.h"
 #include <stdio.h>
 #include <math.h>
@@ -148,7 +151,7 @@ public:
 class lvgImageCtx 
 {
 public:
-  lvgImageCtx(lvgImageCtx *par) : m_images(true,deleteThis)
+  lvgImageCtx(lvgImageCtx *par) : m_images(true,wdl_deletefunc)
   {
     m_in_render=false;
     m_par=par;
@@ -174,7 +177,6 @@ public:
   void render(lvgRenderState *rstate, int wantw, int wanth);
 
 private:
-  static void deleteThis(lvgImageCtx *t) { delete t; }
 
   double parsecoord(const char *p, double scale, bool round)
   {
@@ -605,7 +607,7 @@ void *LICE_LoadLVG(const char *filename)
       fp = _wfopen(wf,L"rb");
   }
 #endif
-  if (!fp) fp = fopen(filename,"rb");
+  if (!fp) fp = WDL_fopenA(filename,"rb");
 
   if (fp)
   {

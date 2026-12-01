@@ -40,14 +40,10 @@
 
 #define addnstr(str,n) __addnstr(CURSES_INSTANCE,str,n)
 #define addstr(str) __addnstr(CURSES_INSTANCE,str,-1)
-#define addnstr_w(str,n) __addnstr_w(CURSES_INSTANCE,str,n)
-#define addstr_w(str) __addnstr_w(CURSES_INSTANCE,str,-1)
 #define addch(c) __addch(CURSES_INSTANCE,c)
 
 #define mvaddstr(y,x,str) __mvaddnstr(CURSES_INSTANCE,y,x,str,-1)
 #define mvaddnstr(y,x,str,n) __mvaddnstr(CURSES_INSTANCE,y,x,str,n)
-#define mvaddstr_w(y,x,str) __mvaddnstr_w(CURSES_INSTANCE,y,x,str,-1)
-#define mvaddnstr_w(y,x,str,n) __mvaddnstr_w(CURSES_INSTANCE,y,x,str,n)
 #define clrtoeol() __clrtoeol(CURSES_INSTANCE)
 #define move(y,x) __move(CURSES_INSTANCE,y,x,0)
 #define attrset(a) (CURSES_INSTANCE)->m_cur_attr=(a)
@@ -69,10 +65,7 @@
 #define WIN32_CURSES_CURSOR_TYPE_HORZBAR 1
 #define WIN32_CURSES_CURSOR_TYPE_BLOCK 2
 
-typedef struct win32CursesFB {
-  wchar_t c;
-  unsigned char attr;
-} win32CursesFB;
+typedef unsigned int win32CursesFB; // low 24 bits: codepoint, high 8 bits: attr
 
 typedef struct win32CursesCtx
 {
@@ -122,6 +115,7 @@ typedef struct win32CursesCtx
 
 extern win32CursesCtx g_curses_context; // declare this if you need it
 extern int *curses_win32_global_user_colortab;
+extern const char *curses_win32_global_font_face_name;
 void init_user_colortab(win32CursesCtx *ctx); // if you're in a hurry, otherwise blinking cursor detects
 
 void curses_setWindowContext(HWND hwnd, win32CursesCtx *ctx);
@@ -131,11 +125,8 @@ HWND curses_CreateWindow(HINSTANCE hInstance, win32CursesCtx *ctx, const char *t
 
 
 void __addnstr(win32CursesCtx *inst, const char *str,int n);
-void __addnstr_w(win32CursesCtx *inst, const wchar_t *str,int n);
 void __move(win32CursesCtx *inst, int y, int x, int noupdest);
-static inline void __addch(win32CursesCtx *inst, wchar_t c) { __addnstr_w(inst,&c,1); }
 static inline void __mvaddnstr(win32CursesCtx *inst, int x, int y, const char *str, int n) { __move(inst,x,y,1); __addnstr(inst,str,n); }
-static inline void __mvaddnstr_w(win32CursesCtx *inst, int x, int y, const wchar_t *str, int n) { __move(inst,x,y,1); __addnstr_w(inst,str,n); }
 
 
 void __clrtoeol(win32CursesCtx *inst);

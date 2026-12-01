@@ -108,10 +108,11 @@ typedef struct _codeHandleFunctionRec
   struct _codeHandleFunctionRec *next; // main linked list (only used for high level functions)
   struct _codeHandleFunctionRec *derivedCopies; // separate linked list, head being the main function, other copies being derived versions
 
-  void *startptr; // compiled code (may be cleared + recompiled when shraed)
+  void *startptr; // compiled code (may be cleared + recompiled when shared)
   opcodeRec *opcodes;
 
-  int startptr_size; 
+  int startptr_size;  // 0=no code. -1 = needs calculation. >0 = size.
+  int startptr_base_size; // initially calculated size of root function
   int tmpspace_req;
     
   int num_params;
@@ -135,16 +136,15 @@ typedef struct _codeHandleFunctionRec
   char fname[NSEEL_MAX_FUNCSIG_NAME+1];
 } _codeHandleFunctionRec;  
   
-#define LLB_DSIZE (65536-64)
 typedef struct _llBlock {
   struct _llBlock *next;
   int sizeused;
-  char block[LLB_DSIZE];
+  int sizealloc;
+  // data follows
 } llBlock;
 
 typedef struct {
-  llBlock *blocks, 
-          *blocks_data;
+  llBlock *blocks_code, *blocks_data;
   void *workTable; // references a chunk in blocks_data
 
   void *code;
@@ -157,17 +157,36 @@ typedef struct {
   void *ramPtr;
 
   int workTable_size; // size (minus padding/extra space) of workTable -- only used if EEL_VALIDATE_WORKTABLE_USE set, but might be handy to have around too
+  int compile_flags;
 } codeHandleType;
 
+typedef struct
+{
+  EEL_F *value;
+  int refcnt;
+  char isreg;
+  char str[1];
+} varNameRec;
 
+typedef struct 
+{
+  void *ptr;
+  int size, alloc;
+} eel_growbuf;
+#define EEL_GROWBUF(type) union { eel_growbuf _growbuf; type *_tval; }
+#define EEL_GROWBUF_RESIZE(gb, newsz) __growbuf_resize(&(gb)->_growbuf, (newsz)*(int)sizeof((gb)->_tval[0])) // <0 to free, does not realloc down otherwise
+#define EEL_GROWBUF_GET(gb) ((gb)->_tval)
+#define EEL_GROWBUF_GET_SIZE(gb) ((gb)->_growbuf.size/(int)sizeof((gb)->_tval[0]))
 
 typedef struct _compileContext
 {
   eel_function_table *registered_func_tab;
+  const char *(*func_check)(const char *fn_name, void *user); // return error message if not permitted
+  void *func_check_user;
 
-  EEL_F **varTable_Values;
-  char   ***varTable_Names;
-  int varTable_numBlocks;
+  EEL_GROWBUF(varNameRec *) varNameList;
+  EEL_F *varValueStore;
+  int varValueStore_left;
 
   int errVar,gotEndOfInput;
   opcodeRec *result;
@@ -176,12 +195,12 @@ typedef struct _compileContext
   void *scanner;
   const char *rdbuf_start, *rdbuf, *rdbuf_end;
 
-  llBlock *tmpblocks_head, // used while compiling, and freed after compiling
+  llBlock *tmpblocks, // used while compiling, and freed after compiling
 
-          *blocks_head,  // used while compiling, transferred to code context (these are pages marked as executable)
+          *blocks_head_code,  // used while compiling, transferred to code context (whole pages marked as executable)
           *blocks_head_data, // used while compiling, transferred to code context
 
-          *pblocks; // persistent blocks, stores data used by varTable_Names, varTable_Values, etc.
+          *ctx_pblocks; // persistent blocks, stores data used by varTable_Names, varTable_Values, etc.
 
   int l_stats[4]; // source bytes, static code bytes, call code bytes, data bytes
   int has_used_global_vars;
@@ -190,6 +209,7 @@ typedef struct _compileContext
 
   // state used while generating functions
   int optimizeDisableFlags;
+  int current_compile_flags;
   struct opcodeRec *directValueCache; // linked list using fn as next
 
   int isSharedFunctions;
@@ -207,19 +227,20 @@ typedef struct _compileContext
   EEL_F (*onString)(void *caller_this, struct eelStringSegmentRec *list);
   EEL_F (*onNamedString)(void *caller_this, const char *name);
 
+  EEL_F *(*getVariable)(void *userctx, const char *name);
+  void *getVariable_userctx;
+
   codeHandleType *tmpCodeHandle;
   
   struct
   {
+    WDL_UINT64 sign_mask[2];
+    WDL_UINT64 abs_mask[2];
     int needfree;
     int maxblocks;
     double closefact;
     EEL_F *blocks[NSEEL_RAM_BLOCKS];
-  } ram_state
-#ifdef __GNUC__
-    __attribute__ ((aligned (8)))
-#endif
-   ;
+  } *ram_state; // allocated from blocks with 16 byte alignment
 
   void *gram_blocks;
 
@@ -227,27 +248,17 @@ typedef struct _compileContext
 }
 compileContext;
 
-#define NSEEL_VARS_PER_BLOCK 64
-
 #define NSEEL_NPARAMS_FLAG_CONST 0x80000
 typedef struct functionType {
       const char *name;
       void *afunc;
-      void *func_e;
       int nParams;
       void *replptrs[4];
       NSEEL_PPPROC pProc;
 } functionType;
 
-
-typedef struct
-{
-  int refcnt;
-  char isreg;
-} varNameHdr;
-
-functionType *nseel_getFunctionFromTable(int idx);
-functionType *nseel_getFunctionFromTableEx(compileContext *ctx, int idx);
+functionType *nseel_getFunctionByName(compileContext *ctx, const char *name, int *mchk); // sets mchk (if non-NULL) to how far allowed to scan forward for duplicate names
+functionType *nseel_enumFunctions(compileContext *ctx, int idx);
 
 opcodeRec *nseel_createCompiledValue(compileContext *ctx, EEL_F value);
 opcodeRec *nseel_createCompiledValuePtr(compileContext *ctx, EEL_F *addrValue, const char *namestr);
@@ -304,6 +315,8 @@ EEL_F * NSEEL_CGEN_CALL __NSEEL_RAM_MemSet(EEL_F **blocks,EEL_F *dest, EEL_F *v,
 EEL_F * NSEEL_CGEN_CALL __NSEEL_RAM_MemFree(void *blocks, EEL_F *which);
 EEL_F * NSEEL_CGEN_CALL __NSEEL_RAM_MemTop(void *blocks, EEL_F *which);
 EEL_F * NSEEL_CGEN_CALL __NSEEL_RAM_MemCpy(EEL_F **blocks,EEL_F *dest, EEL_F *src, EEL_F *lenptr);
+EEL_F NSEEL_CGEN_CALL __NSEEL_RAM_MemSumProducts(EEL_F **blocks,EEL_F *dest, EEL_F *src, EEL_F *lenptr);
+EEL_F NSEEL_CGEN_CALL __NSEEL_RAM_MemInsertShuffle(EEL_F **blocks,EEL_F *buf, EEL_F *len, EEL_F *value);
 EEL_F NSEEL_CGEN_CALL __NSEEL_RAM_Mem_SetValues(EEL_F **blocks, INT_PTR np, EEL_F **parms);
 EEL_F NSEEL_CGEN_CALL __NSEEL_RAM_Mem_GetValues(EEL_F **blocks, INT_PTR np, EEL_F **parms);
 

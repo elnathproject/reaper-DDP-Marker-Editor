@@ -30,12 +30,12 @@
 #include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
-#include <sys/fcntl.h>
+#include <poll.h>
+#include <fcntl.h>
 #include <sys/resource.h>
 
 
 #include "swell-internal.h"
-
 
 #ifdef SWELL_TARGET_OSX
 #include <Carbon/Carbon.h>
@@ -44,6 +44,8 @@
 #ifdef __APPLE__
 #include <sched.h>
 #include <sys/errno.h>
+#else
+#include <sys/wait.h>
 #endif
 
 #ifdef __linux__
@@ -56,6 +58,13 @@
 #include "../wdlatomic.h"
 #include "../mutex.h"
 #include "../assocarray.h"
+#include "../wdlcstring.h"
+
+void (*SWELL_DDrop_onDragLeave)();
+void (*SWELL_DDrop_onDragOver)(POINT pt);
+void (*SWELL_DDrop_onDragEnter)(void *hGlobal, POINT pt);
+const char* (*SWELL_DDrop_getDroppedFileTargetPath)(const char* extension);
+
 
 void Sleep(int ms)
 {
@@ -64,24 +73,32 @@ void Sleep(int ms)
 
 DWORD GetTickCount()
 {
+#ifdef __APPLE__
+  // could switch to mach_getabsolutetime() maybe
   struct timeval tm={0,};
   gettimeofday(&tm,NULL);
   return (DWORD) (tm.tv_sec*1000 + tm.tv_usec/1000);
+#else
+  struct timespec ts={0,};
+  clock_gettime(CLOCK_MONOTONIC,&ts);
+  return (DWORD) (ts.tv_sec*1000 + ts.tv_nsec/1000000);
+#endif
 }
 
 
 static void intToFileTime(time_t t, FILETIME *out)
 {
+  // see WDL_DirScan::GetCurrentLastWriteTime and similar
   unsigned long long a=(unsigned long long)t; // seconds since january 1st, 1970
-  a+=(60*60*24*(365*4+1)/4)*(long long)(1970-1601); // this is approximate
-  a*=1000*10000; // seconds to 1/10th microseconds (100 nanoseconds)
+  a += 11644473600ull; // 1601-1970
+  a *= 10000000; // seconds to 1/10th microseconds (100 nanoseconds)
   out->dwLowDateTime=a & 0xffffffff;
   out->dwHighDateTime=a>>32;
 }
 
 BOOL GetFileTime(int filedes, FILETIME *lpCreationTime, FILETIME *lpLastAccessTime, FILETIME *lpLastWriteTime)
 {
-  if (filedes<0) return 0;
+  if (WDL_NOT_NORMALLY(filedes<0)) return 0;
   struct stat st;
   if (fstat(filedes,&st)) return 0;
   
@@ -128,11 +145,25 @@ unsigned int  _controlfp(unsigned int flag, unsigned int mask)
 #endif
 }
 
+#ifndef SWELL_TARGET_OSX
+static WDL_PtrList<void> s_zombie_handles;
+void swell_cleanupZombies()
+{
+  int x = s_zombie_handles.GetSize();
+  while (--x>=0)
+  {
+    HANDLE h = s_zombie_handles.Get(x);
+    if (WaitForSingleObject(h,0) != WAIT_TIMEOUT)
+      s_zombie_handles.Delete(x,free);
+  }
+}
+
+#endif
 
 BOOL CloseHandle(HANDLE hand)
 {
   SWELL_InternalObjectHeader *hdr=(SWELL_InternalObjectHeader*)hand;
-  if (!hdr) return FALSE;
+  if (WDL_NOT_NORMALLY(!hdr)) return FALSE;
   if (hdr->type <= INTERNAL_OBJECT_START || hdr->type >= INTERNAL_OBJECT_END) return FALSE;
   
   if (!wdl_atomic_decr(&hdr->count))
@@ -163,8 +194,6 @@ BOOL CloseHandle(HANDLE hand)
       case INTERNAL_OBJECT_THREAD:
         {
           SWELL_InternalObjectHeader_Thread *thr = (SWELL_InternalObjectHeader_Thread*)hdr;
-          void *tmp;
-          pthread_join(thr->pt,&tmp);
           pthread_detach(thr->pt);
         }
       break;
@@ -174,6 +203,15 @@ BOOL CloseHandle(HANDLE hand)
           SWELL_InternalObjectHeader_NSTask *nst = (SWELL_InternalObjectHeader_NSTask*)hdr;
           extern void SWELL_ReleaseNSTask(void *);
           if (nst->task) SWELL_ReleaseNSTask(nst->task);
+        }
+      break;
+#else
+      case INTERNAL_OBJECT_PID:
+        swell_cleanupZombies();
+        if (WaitForSingleObject(hand,0)==WAIT_TIMEOUT)
+        {
+          s_zombie_handles.Add(hand);
+          return TRUE;
         }
       break;
 #endif
@@ -198,39 +236,51 @@ HANDLE CreateEventAsSocket(void *SA, BOOL manualReset, BOOL initialSig, const ch
   fcntl(buf->socket[0], F_SETFL, fcntl(buf->socket[0],F_GETFL) | O_NONBLOCK); // nonblocking
 
   char c=0;
-  if (initialSig&&buf->socket[1]>=0) write(buf->socket[1],&c,1);
+  if (initialSig&&buf->socket[1]>=0)
+  {
+    if (write(buf->socket[1],&c,1) != 1)
+    {
+      WDL_ASSERT( false /* write to socket failed in CreateEventAsSocket() */ );
+    }
+  }
 
   return buf;
 }
 
 DWORD WaitForAnySocketObject(int numObjs, HANDLE *objs, DWORD msTO) // only supports special (socket) handles at the moment 
 {
-  int max_s=0;
-  fd_set s;
-  FD_ZERO(&s);
-  int x;
+  struct pollfd list1[128];
+  WDL_TypedBuf<struct pollfd> list2;
+  struct pollfd *fds = numObjs > 128 ? list2.ResizeOK(numObjs) : list1;
+  if (WDL_NOT_NORMALLY(!fds)) { numObjs = 128; fds = list1; }
+  int x, nfds = 0;
   for (x = 0; x < numObjs; x ++)
   {
     SWELL_InternalObjectHeader_SocketEvent *se = (SWELL_InternalObjectHeader_SocketEvent *)objs[x];
-    if ((se->hdr.type == INTERNAL_OBJECT_EXTERNALSOCKET || se->hdr.type == INTERNAL_OBJECT_SOCKETEVENT) && se->socket[0]>=0)
+    if (WDL_NORMALLY(se) &&
+        WDL_NORMALLY(se->hdr.type == INTERNAL_OBJECT_EXTERNALSOCKET || se->hdr.type == INTERNAL_OBJECT_SOCKETEVENT) && 
+        WDL_NORMALLY(se->socket[0]>=0))
     {
-      FD_SET(se->socket[0],&s);
-      if (se->socket[0] > max_s) max_s = se->socket[0];
+      fds[nfds].fd = se->socket[0];
+      fds[nfds].events = POLLIN;
+      fds[nfds].revents = 0;
+      nfds++;
     }
   }
 
-  if (max_s>0)
+  if (nfds>0)
   {
 again:
-    struct timeval tv;
-    tv.tv_sec = msTO/1000;
-    tv.tv_usec = (msTO%1000)*1000;
-    if (select(max_s+1,&s,NULL,NULL,msTO==INFINITE?NULL:&tv)>0) for (x = 0; x < numObjs; x ++)
+    const int res = poll(fds,nfds,msTO == INFINITE ? -1 : msTO);
+    int pos = 0;
+    if (res>0) for (x = 0; x < numObjs; x ++)
     {
       SWELL_InternalObjectHeader_SocketEvent *se = (SWELL_InternalObjectHeader_SocketEvent *)objs[x];
-      if ((se->hdr.type == INTERNAL_OBJECT_EXTERNALSOCKET || se->hdr.type == INTERNAL_OBJECT_SOCKETEVENT) && se->socket[0]>=0) 
+      if (WDL_NORMALLY(se) &&
+          WDL_NORMALLY(se->hdr.type == INTERNAL_OBJECT_EXTERNALSOCKET || se->hdr.type == INTERNAL_OBJECT_SOCKETEVENT) && 
+          WDL_NORMALLY(se->socket[0]>=0))
       {
-        if (FD_ISSET(se->socket[0],&s)) 
+        if (fds[pos].revents & POLLIN)
         {
           if (se->hdr.type == INTERNAL_OBJECT_SOCKETEVENT && se->autoReset)
           {
@@ -239,8 +289,10 @@ again:
           }
           return WAIT_OBJECT_0 + x;
         }
+        pos++;
       }
     }
+    if (res < 0) return WAIT_FAILED;
   }
   
   return WAIT_TIMEOUT;
@@ -249,7 +301,7 @@ again:
 DWORD WaitForSingleObject(HANDLE hand, DWORD msTO)
 {
   SWELL_InternalObjectHeader *hdr=(SWELL_InternalObjectHeader*)hand;
-  if (!hdr) return WAIT_FAILED;
+  if (WDL_NOT_NORMALLY(!hdr)) return WAIT_FAILED;
   
   switch (hdr->type)
   {
@@ -261,40 +313,71 @@ DWORD WaitForSingleObject(HANDLE hand, DWORD msTO)
         if (nst->task) return SWELL_WaitForNSTask(nst->task,msTO);
       }
     break;
+#else
+    case INTERNAL_OBJECT_PID:
+      {
+        SWELL_InternalObjectHeader_PID *pb = (SWELL_InternalObjectHeader_PID*)hdr;
+        if (pb->pid) 
+        {
+          if (pb->done) return WAIT_OBJECT_0;
+
+          int wstatus=0;
+          if (msTO == INFINITE || msTO == 0)
+          {
+            pid_t v = waitpid(pb->pid,&wstatus,msTO == INFINITE ? 0 : WNOHANG);
+            if (v == 0) return WAIT_TIMEOUT;
+            if (v < 0) return WAIT_FAILED;
+          }
+          else
+          {
+            const DWORD start_t = GetTickCount();
+            for (;;)
+            {
+              pid_t v = waitpid(pb->pid,&wstatus,WNOHANG);
+              if (v > 0) break;
+
+              if (v < 0) return WAIT_FAILED;
+              if ((GetTickCount()-start_t) > msTO) return WAIT_TIMEOUT;
+              Sleep(1);
+            }
+          }
+          if (!pb->done)
+          {
+            pb->done=1;
+            pb->result = WEXITSTATUS(wstatus);
+          }
+          return WAIT_OBJECT_0;
+        }
+      }
+    break;
 #endif
     case INTERNAL_OBJECT_THREAD:
       {
         SWELL_InternalObjectHeader_Thread *thr = (SWELL_InternalObjectHeader_Thread*)hdr;
-        void *tmp;
-        if (!thr->done) 
+        if (thr->done) return WAIT_OBJECT_0;
+        if (!msTO) return WAIT_TIMEOUT;
+
+        const DWORD d=GetTickCount();
+        for (;;)
         {
-          if (!msTO) return WAIT_TIMEOUT;
-          if (msTO != INFINITE)
-          {
-            DWORD d=GetTickCount()+msTO;
-            while (GetTickCount()<d && !thr->done) Sleep(1);
-            if (!thr->done) return WAIT_TIMEOUT;
-          }
+          Sleep(1);
+          if (thr->done) return WAIT_OBJECT_0;
+          if (msTO != INFINITE && (GetTickCount()-d)>=msTO) return WAIT_TIMEOUT;
         }
-    
-        if (!pthread_join(thr->pt,&tmp)) return WAIT_OBJECT_0;      
       }
     break;
     case INTERNAL_OBJECT_EXTERNALSOCKET:
     case INTERNAL_OBJECT_SOCKETEVENT:
       {
         SWELL_InternalObjectHeader_SocketEvent *se = (SWELL_InternalObjectHeader_SocketEvent *)hdr;
-        if (se->socket[0]<0) Sleep(msTO!=INFINITE?msTO:1);
+        if (WDL_NOT_NORMALLY(se->socket[0]<0)) Sleep(msTO!=INFINITE?msTO:1);
         else
         {
-          fd_set s;
-          FD_ZERO(&s);
 again:
-          FD_SET(se->socket[0],&s);
-          struct timeval tv;
-          tv.tv_sec = msTO/1000;
-          tv.tv_usec = (msTO%1000)*1000;
-          if (select(se->socket[0]+1,&s,NULL,NULL,msTO==INFINITE?NULL:&tv)>0 && FD_ISSET(se->socket[0],&s)) 
+          struct pollfd fd = { se->socket[0], POLLIN, 0 };
+          const int res = poll(&fd,1,msTO==INFINITE?-1 : msTO);
+          if (res < 0) return WAIT_FAILED;
+          if (res>0 && (fd.revents&POLLIN))
           {
             if (se->hdr.type == INTERNAL_OBJECT_SOCKETEVENT && se->autoReset)
             {
@@ -337,11 +420,10 @@ again:
               break;
             }
 #else
-            struct timeval tm={0,};
-            gettimeofday(&tm,NULL);
             struct timespec ts;
-            ts.tv_sec = msTO/1000 + tm.tv_sec;
-            ts.tv_nsec = (tm.tv_usec + (msTO%1000)*1000) * 1000;
+            clock_gettime(CLOCK_MONOTONIC,&ts);
+            ts.tv_sec += msTO/1000;
+            ts.tv_nsec += (msTO%1000)*1000000;
             if (ts.tv_nsec>=1000000000) 
             {
               int n = ts.tv_nsec/1000000000;
@@ -400,8 +482,23 @@ HANDLE CreateEvent(void *SA, BOOL manualReset, BOOL initialSig, const char *igno
   buf->isSignal = !!initialSig;
   buf->isManualReset = !!manualReset;
   
-  pthread_mutex_init(&buf->mutex,NULL);
+  pthread_mutexattr_t attr;
+  pthread_mutexattr_init(&attr);
+#ifdef __linux__
+  pthread_mutexattr_setprotocol(&attr,PTHREAD_PRIO_INHERIT);
+#endif
+  pthread_mutex_init(&buf->mutex,&attr);
+  pthread_mutexattr_destroy(&attr);
+
+#ifndef __APPLE__
+  pthread_condattr_t cattr;
+  pthread_condattr_init(&cattr);
+  pthread_condattr_setclock(&cattr,CLOCK_MONOTONIC);
+  pthread_cond_init(&buf->cond,&cattr);
+  pthread_condattr_destroy(&cattr);
+#else
   pthread_cond_init(&buf->cond,NULL);
+#endif
   
   return (HANDLE)buf;
 }
@@ -440,7 +537,7 @@ BOOL SetThreadPriority(HANDLE hand, int prio)
   }
 #endif
 
-  if (!evt || evt->hdr.type != INTERNAL_OBJECT_THREAD) return FALSE;
+  if (WDL_NOT_NORMALLY(!evt || evt->hdr.type != INTERNAL_OBJECT_THREAD)) return FALSE;
   
   if (evt->done) return FALSE;
     
@@ -469,6 +566,8 @@ BOOL SetThreadPriority(HANDLE hand, int prio)
       {
         lb--;
         if (prio < THREAD_PRIORITY_ABOVE_NORMAL) lb--;
+
+        if (lb > 40) lb = 40; // if not HIGHEST or higher, do not permit RT priority of more than 40
       }
     }
     param.sched_priority = lb < 1 ? 1 : lb;
@@ -480,6 +579,8 @@ BOOL SetThreadPriority(HANDLE hand, int prio)
   {
     // this is for darwin, but might work elsewhere
     param.sched_priority = 31 + prio;
+    if (prio >= THREAD_PRIORITY_TIME_CRITICAL) // this could be _HIGHEST eventually
+      pol = SCHED_FIFO;
 
     int mt=sched_get_priority_min(pol);
     if (param.sched_priority<mt||param.sched_priority > (mt=sched_get_priority_max(pol)))param.sched_priority=mt;
@@ -496,7 +597,7 @@ BOOL SetThreadPriority(HANDLE hand, int prio)
 BOOL SetEvent(HANDLE hand)
 {
   SWELL_InternalObjectHeader_Event *evt=(SWELL_InternalObjectHeader_Event*)hand;
-  if (!evt) return FALSE;
+  if (WDL_NOT_NORMALLY(!evt)) return FALSE;
   if (evt->hdr.type == INTERNAL_OBJECT_EVENT) 
   {
     pthread_mutex_lock(&evt->mutex);
@@ -516,23 +617,25 @@ BOOL SetEvent(HANDLE hand)
     {
       if (se->socket[0]>=0) 
       {
-        fd_set s;
-        FD_ZERO(&s);
-        FD_SET(se->socket[0],&s);
-        struct timeval tv={0,};
-        if (select(se->socket[0]+1,&s,NULL,NULL,&tv)>0 && FD_ISSET(se->socket[0],&s)) return TRUE; // already set
+        struct pollfd fd = { se->socket[0], POLLIN, 0 };
+        int res = poll(&fd,1,0);
+        if (res > 0 && (fd.revents&POLLIN)) return TRUE; // already set
       }
       char c=0; 
-      write(se->socket[1],&c,1); 
+      if (write(se->socket[1],&c,1) != 1)
+      {
+        WDL_ASSERT( false /* write to socket failed in SetEvent() */ );
+      }
     }
     return TRUE;
   }
+  WDL_ASSERT(false);
   return FALSE;
 }
 BOOL ResetEvent(HANDLE hand)
 {
   SWELL_InternalObjectHeader_Event *evt=(SWELL_InternalObjectHeader_Event*)hand;
-  if (!evt) return FALSE;
+  if (WDL_NOT_NORMALLY(!evt)) return FALSE;
   if (evt->hdr.type == INTERNAL_OBJECT_EVENT) 
   {
     evt->isSignal=false;
@@ -544,11 +647,34 @@ BOOL ResetEvent(HANDLE hand)
     if (se->socket[0]>=0)
     {
       char buf[128];
-      read(se->socket[0],buf,sizeof(buf));
+      if (read(se->socket[0],buf,sizeof(buf)) < 0)
+      {
+        WDL_ASSERT( false /* read from socket failed in ResetEvent() */ );
+      }
     }
     return TRUE;
   }
+  WDL_ASSERT(false);
   return FALSE;
+}
+
+BOOL MoveFile(const char *srcfilename, const char *destfilename)
+{
+  // match Windows semantics: if destfilename already exists, do not overwrite
+  // ...unless it is the same filename on a case-insensitive filesystem
+
+  struct stat deststat, srcstat;
+  if (!stat(destfilename,&deststat))
+  {
+    if (stat(srcfilename, &srcstat)) return false; // do not allow renaming a file that doesn't exist
+
+    // do not allow overwriting a file
+    // but if they are the same file (e.g. case-insensitive filesystem), then rename
+    if (srcstat.st_dev != deststat.st_dev ||
+        srcstat.st_ino != deststat.st_ino) return false;
+  }
+
+  return !rename(srcfilename, destfilename);
 }
 
 BOOL WinOffsetRect(LPRECT lprc, int dx, int dy)
@@ -591,10 +717,21 @@ int WinIntersectRect(RECT *out, const RECT *in1, const RECT *in2)
 }
 void WinUnionRect(RECT *out, const RECT *in1, const RECT *in2)
 {
-  out->left = wdl_min(in1->left,in2->left);
-  out->top = wdl_min(in1->top,in2->top);
-  out->right=wdl_max(in1->right,in2->right);
-  out->bottom=wdl_max(in1->bottom,in2->bottom);
+  if (in1->left == in1->right && in1->top == in1->bottom) 
+  {
+    *out = *in2;
+  }
+  else if (in2->left == in2->right && in2->top == in2->bottom) 
+  {
+    *out = *in1;
+  }
+  else
+  {
+    out->left = wdl_min(in1->left,in2->left);
+    out->top = wdl_min(in1->top,in2->top);
+    out->right=wdl_max(in1->right,in2->right);
+    out->bottom=wdl_max(in1->bottom,in2->bottom);
+  }
 }
 
 
@@ -664,28 +801,29 @@ char *lstrcpyn(char *dest, const char *src, int l)
 }
 
 static WDL_Mutex s_libraryMutex;
-static int libkeycomp(void **p1, void **p2)
-{
-  INT_PTR a=(INT_PTR)(*p1) - (INT_PTR)(*p2);
-  if (a<0)return -1;
-  if (a>0) return 1;
-  return 0;
-}
-static WDL_AssocArray<void *, SWELL_HINSTANCE *> s_loadedLibs(libkeycomp); // index by OS-provided handle (rather than filename since filenames could be relative etc)
+static WDL_KeyedArray<void *, SWELL_HINSTANCE *> s_loadedLibs; // index by OS-provided handle (rather than filename since filenames could be relative etc)
 
 HINSTANCE LoadLibrary(const char *fn)
 {
   return LoadLibraryGlobals(fn,false);
 }
+
+#ifndef SWELL_TARGET_OSX
+extern "C" {
+  void *SWELLAPI_GetFunc(const char *name);
+};
+#endif
+      
+
 HINSTANCE LoadLibraryGlobals(const char *fn, bool symbolsAsGlobals)
 {
   if (!fn || !*fn) return NULL;
   
   void *inst = NULL, *bundleinst=NULL;
 
-#ifdef SWELL_TARGET_OSX
   struct stat ss;
-  if (stat(fn,&ss) || (ss.st_mode&S_IFDIR))
+#ifdef SWELL_TARGET_OSX
+  if (stat(fn,&ss) || (ss.st_mode&S_IFMT) == S_IFDIR)
   {
     CFStringRef str=(CFStringRef)SWELL_CStringToCFString(fn); 
     CFURLRef r=CFURLCreateWithFileSystemPath(NULL,str,kCFURLPOSIXPathStyle,true);
@@ -710,7 +848,15 @@ HINSTANCE LoadLibraryGlobals(const char *fn, bool symbolsAsGlobals)
 #endif
   {
     inst=dlopen(fn,RTLD_NOW|(symbolsAsGlobals?RTLD_GLOBAL:RTLD_LOCAL));
-    if (!inst) return 0;
+    if (!inst) 
+    {
+      if (fn[0] == '/' && !stat(fn,&ss) && (ss.st_mode&S_IFMT) != S_IFDIR)
+      {
+        const char *err = dlerror();
+        fprintf(stderr,"swell: dlopen() failed: %s\n",err ? err : fn);
+      }
+      return 0;
+    }
   }
 
   WDL_MutexLock lock(&s_libraryMutex);
@@ -726,14 +872,19 @@ HINSTANCE LoadLibraryGlobals(const char *fn, bool symbolsAsGlobals)
     rec->refcnt = 1;
     s_loadedLibs.Insert(bundleinst ? bundleinst : inst,rec);
   
+#ifndef SWELL_EXTRA_MINIMAL
     int (*SWELL_dllMain)(HINSTANCE, DWORD, LPVOID) = 0;
     BOOL (*dllMain)(HINSTANCE, DWORD, LPVOID) = 0;
     *(void **)&SWELL_dllMain = GetProcAddress(rec,"SWELL_dllMain");
     if (SWELL_dllMain)
     {
-      void *SWELLAPI_GetFunc(const char *name);
-      
-      if (!SWELL_dllMain(rec,DLL_PROCESS_ATTACH,(void*)NULL)) // todo: eventually pass SWELLAPI_GetFunc, maybe?
+      if (!SWELL_dllMain(rec,DLL_PROCESS_ATTACH,
+#ifdef SWELL_TARGET_OSX
+            NULL
+#else
+            (void*)SWELLAPI_GetFunc
+#endif
+            ))
       {
         FreeLibrary(rec);
         return 0;
@@ -751,6 +902,7 @@ HINSTANCE LoadLibraryGlobals(const char *fn, bool symbolsAsGlobals)
     }
     rec->SWELL_dllMain = SWELL_dllMain;
     rec->dllMain = dllMain;
+#endif
   }
   else rec->refcnt++;
 
@@ -759,7 +911,7 @@ HINSTANCE LoadLibraryGlobals(const char *fn, bool symbolsAsGlobals)
 
 void *GetProcAddress(HINSTANCE hInst, const char *procName)
 {
-  if (!hInst) return 0;
+  if (WDL_NOT_NORMALLY(!hInst)) return 0;
 
   SWELL_HINSTANCE *rec=(SWELL_HINSTANCE*)hInst;
 
@@ -781,7 +933,7 @@ void *GetProcAddress(HINSTANCE hInst, const char *procName)
 
 BOOL FreeLibrary(HINSTANCE hInst)
 {
-  if (!hInst) return FALSE;
+  if (WDL_NOT_NORMALLY(!hInst)) return FALSE;
 
   WDL_MutexLock lock(&s_libraryMutex);
 
@@ -796,11 +948,13 @@ BOOL FreeLibrary(HINSTANCE hInst)
     s_loadedLibs.Delete(rec->instptr); 
 #endif
     
+#ifndef SWELL_EXTRA_MINIMAL
     if (rec->SWELL_dllMain) 
     {
       rec->SWELL_dllMain(rec,DLL_PROCESS_DETACH,NULL);
       if (rec->dllMain) rec->dllMain(rec,DLL_PROCESS_DETACH,NULL);
     }
+#endif
   }
 
 #ifdef SWELL_TARGET_OSX
@@ -818,6 +972,7 @@ BOOL FreeLibrary(HINSTANCE hInst)
 void* SWELL_GetBundle(HINSTANCE hInst)
 {
   SWELL_HINSTANCE* rec=(SWELL_HINSTANCE*)hInst;
+  WDL_ASSERT(rec!=NULL);
 #ifdef SWELL_TARGET_OSX
   if (rec) return rec->bundleinstptr;
 #else
@@ -862,11 +1017,19 @@ DWORD GetModuleFileName(HINSTANCE hInst, char *fn, DWORD nSize)
 #elif defined(__linux__)
   if (!instptr) // get exe file name
   {
-    char tmp[64];
-    sprintf(tmp,"/proc/%d/exe",getpid());
-    int sz=readlink(tmp,fn,nSize);
-    if (sz<0)sz=0;
-    else if ((DWORD)sz>=nSize)sz=nSize-1;
+    int sz=readlink("/proc/self/exe",fn,nSize);
+    if (sz<1)
+    {
+       static char tmp;
+       // this will likely not work if the program was launched with a relative path 
+       // and the cwd has changed, but give it a try anyway
+       Dl_info inf={0,};
+       if (dladdr(&tmp,&inf) && inf.dli_fname)
+         sz = (int) strlen(inf.dli_fname);
+       else
+         sz=0;
+    }
+    if ((DWORD)sz>=nSize)sz=nSize-1;
     fn[sz]=0;
     return sz;
   }
@@ -936,6 +1099,11 @@ void GetTempPath(int bufsz, char *buf)
 const char *g_swell_appname;
 char *g_swell_defini;
 const char *g_swell_fontpangram;
+#ifdef SWELL_TARGET_GDK
+bool swell_gdk_set_fullscreen(HWND, int);
+#endif
+
+int *g_swell_focusrect_color;
 
 void *SWELL_ExtendedAPI(const char *key, void *v)
 {
@@ -946,10 +1114,10 @@ void *SWELL_ExtendedAPI(const char *key, void *v)
     g_swell_defini = v ? strdup((const char *)v) : NULL;
 
     #ifndef SWELL_TARGET_OSX
-    char buf[128];
+    char buf[1024];
     GetPrivateProfileString(".swell","max_open_files","",buf,sizeof(buf),"");
     if (!buf[0])
-      WritePrivateProfileString(".swell","max_open_files","auto // (default is max of default or 16384)","");
+      WritePrivateProfileString(".swell","max_open_files","auto // (default is min of default or 16384)","");
 
     struct rlimit rl = {0,};
     getrlimit(RLIMIT_NOFILE,&rl); 
@@ -969,15 +1137,27 @@ void *SWELL_ExtendedAPI(const char *key, void *v)
     #endif
 
     #ifdef SWELL_TARGET_GDK
+      if (g_swell_defini)
+      {
+        void swell_load_color_theme(const char *fn);
+        lstrcpyn_safe(buf,g_swell_defini,sizeof(buf));
+        WDL_remove_filepart(buf);
+        if (buf[0])
+        {
+          lstrcatn(buf,"/libSwell.colortheme",sizeof(buf));
+          swell_load_color_theme(buf);
+          WDL_remove_fileext(buf);
+          lstrcatn(buf,"-user.colortheme",sizeof(buf));
+          swell_load_color_theme(buf);
+        }
+      }
+
       GetPrivateProfileString(".swell","ui_scale","",buf,sizeof(buf),"");
       if (buf[0])
       {
         double sc = atof(buf);
         if (sc > 0.01 && sc < 10.0 && sc != 1.0)
         {
-          #define __scale(x,c) g_swell_ctheme.x = (int) (g_swell_ctheme.x * sc + 0.5);
-            SWELL_GENERIC_THEMESIZEDEFS(__scale,__scale)
-          #undef __scale
           g_swell_ui_scale = (int) (256 * sc + 0.5);
         }
       }
@@ -985,19 +1165,73 @@ void *SWELL_ExtendedAPI(const char *key, void *v)
       {
         WritePrivateProfileString(".swell","ui_scale","1.0 // scales the sizes in libSwell.colortheme","");
       }
+
+      bool no_auto_hidpi=false;
+      GetPrivateProfileString(".swell","ui_scale_auto","",buf,sizeof(buf),"");
+      if (buf[0])
+      {
+        const char *p = buf;
+        while (*p == ' ') p++;
+        if (*p == '0' && atoi(p) == 0)
+          no_auto_hidpi=true;
+      }
+      else
+      {
+        WritePrivateProfileString(".swell","ui_scale_auto","1 // set to 0 to disable system DPI detection (only used when ui_scale=1)","");
+      }
+     
+      swell_scaling_init(no_auto_hidpi);
+
+      if (g_swell_ui_scale != 256)
+      {
+        const double sc = g_swell_ui_scale * (1.0 / 256.0);
+        if (sc>0) g_swell_ctheme.default_font_size--;
+        #define __scale(x,c) g_swell_ctheme.x = (int) (g_swell_ctheme.x * sc + 0.5);
+          SWELL_GENERIC_THEMESIZEDEFS(__scale,__scale)
+        #undef __scale
+        if (sc>0) g_swell_ctheme.default_font_size++;
+      }
     #endif
   }
   else if (!strcmp(key,"FONTPANGRAM"))
   {
     g_swell_fontpangram = (const char *)v;
   }
-#ifndef SWELL_TARGET_OSX
-  else if (!strcmp(key,"FULLSCREEN") || !strcmp(key,"-FULLSCREEN"))
+#ifdef SWELL_TARGET_GDK
+  else if (!strcmp(key,"-FULLSCREEN"))
+    return v && swell_gdk_set_fullscreen((HWND)v,0) ? v : NULL;
+  else if (!strcmp(key,"FULLSCREEN"))
+    return v && swell_gdk_set_fullscreen((HWND)v,1) ? v : NULL;
+  else if (!strcmp(key,"oFULLSCREEN"))
+    return v && swell_gdk_set_fullscreen((HWND)v,2) ? v : NULL;
+  else if (!strcmp(key,"activate_app"))
   {
-    int swell_fullscreenWindow(HWND, BOOL);
-    return (void*)(INT_PTR)swell_fullscreenWindow((HWND)v, key[0] != '-');
+    void swell_gdk_reactivate_app(void);
+    swell_gdk_reactivate_app();
+  }
+  else if (!strcmp(key,"PREVENT_SCREENSAVER") || !strcmp(key,"-PREVENT_SCREENSAVER"))
+  {
+    void swell_gdk_prevent_screensaver(bool, const char *v);
+    swell_gdk_prevent_screensaver(key[0] != '-', (const char *) v);
   }
 #endif
+#ifdef SWELL_SUPPORT_GTK
+  else if (!strcmp(key,"LOAD_GTK"))
+  {
+    bool SWELL_load_gtk(void);
+    return SWELL_load_gtk() ? (void*)"OK": NULL;
+  }
+  else if (!strcmp(key,"IME_ENABLED"))
+  {
+    extern bool swell_ime_enabled;
+    return &swell_ime_enabled;
+  }
+#endif
+  else if (!strcmp(key,"SWELL_DDrop_onDragLeave")) { *(void **)&SWELL_DDrop_onDragLeave = v; return v; }
+  else if (!strcmp(key,"SWELL_DDrop_onDragOver")) { *(void **)&SWELL_DDrop_onDragOver = v; return v; }
+  else if (!strcmp(key,"SWELL_DDrop_onDragEnter")) { *(void **)&SWELL_DDrop_onDragEnter = v; return v; }
+  else if (!strcmp(key,"SWELL_DDrop_getDroppedFileTargetPath")) { *(void **)&SWELL_DDrop_getDroppedFileTargetPath = v; return v; }
+  else if (!strcmp(key,"focusrectcolor")) { g_swell_focusrect_color = (int *)v; return &g_swell_focusrect_color; }
   return NULL;
 }
 

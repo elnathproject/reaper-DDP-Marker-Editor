@@ -18,6 +18,7 @@
 #define CURSOR_BLINK_TIMER_ZEROEVERY 3
 
 #define WIN32CURSES_CLASS_NAME "WDLCursesWindow"
+#define LWIN32CURSES_CLASS_NAME L"WDLCursesWindow"
 
 static void doFontCalc(win32CursesCtx*, HDC);
 static void reInitializeContext(win32CursesCtx *ctx);
@@ -67,32 +68,11 @@ void __addnstr(win32CursesCtx *ctx, const char *str,int n)
   while (n && *str)
   {
     int c,sz=wdl_utf8_parsechar(str,&c);
-    p->c=(wchar_t)c;
-    p->attr=attr;
-    p++;
+    *p++ = (c&0xFFFFFF) | (attr << 24);
     str+=sz;
     if (n > 0 && (n-=sz)<0) n = 0;
 
-	  if (++ctx->m_cursor_x >= cols) break;
-  }
-  m_InvalidateArea(ctx,sx,sy,sy < ctx->m_cursor_y ? cols : ctx->m_cursor_x+1,ctx->m_cursor_y+1);
-}
-
-void __addnstr_w(win32CursesCtx *ctx, const wchar_t *str,int n)
-{
-  if (!ctx||n==0) return;
-
-  const int sx=ctx->m_cursor_x, sy=ctx->m_cursor_y, cols=ctx->cols;
-  if (!ctx->m_framebuffer || sy < 0 || sy >= ctx->lines || sx < 0 || sx >= cols) return;
-  win32CursesFB *p=ctx->m_framebuffer + (sx + sy*cols);
-
-  const unsigned char attr = ctx->m_cur_attr;
-  while (n-- && *str)
-  {
-    p->c=*str++;
-    p->attr=attr;
-    p++;
-	  if (++ctx->m_cursor_x >= cols)  break;
+    if (++ctx->m_cursor_x >= cols) break;
   }
   m_InvalidateArea(ctx,sx,sy,sy < ctx->m_cursor_y ? cols : ctx->m_cursor_x+1,ctx->m_cursor_y+1);
 }
@@ -106,12 +86,8 @@ void __clrtoeol(win32CursesCtx *ctx)
   if (!ctx->m_framebuffer || ctx->m_cursor_y < 0 || ctx->m_cursor_y >= ctx->lines || n < 1) return;
   win32CursesFB *p=ctx->m_framebuffer + (ctx->m_cursor_x + ctx->m_cursor_y*ctx->cols);
   int sx=ctx->m_cursor_x;
-  while (n--)
-  {
-    p->c=0;
-    p->attr=ctx->m_cur_erase_attr;
-    p++;
-  }
+  const unsigned int fill = ctx->m_cur_erase_attr << 24;
+  while (n--) *p++ = fill;
   m_InvalidateArea(ctx,sx,ctx->m_cursor_y,ctx->cols,ctx->m_cursor_y+1);
 }
 
@@ -157,6 +133,7 @@ void __init_pair(win32CursesCtx *ctx, int pair, int fcolor, int bcolor)
 }
 
 int *curses_win32_global_user_colortab;
+const char *curses_win32_global_font_face_name;
 
 static LRESULT xlateKey(int msg, WPARAM wParam, LPARAM lParam)
 {
@@ -166,29 +143,29 @@ static LRESULT xlateKey(int msg, WPARAM wParam, LPARAM lParam)
     if (lParam & FVIRTKEY)
 #endif
     switch (wParam)
-	  {
-	    case VK_HOME: return KEY_HOME;
-	    case VK_UP: return KEY_UP;
-	    case VK_PRIOR: return KEY_PPAGE;
-	    case VK_LEFT: return KEY_LEFT;
-	    case VK_RIGHT: return KEY_RIGHT;
-	    case VK_END: return KEY_END;
-	    case VK_DOWN: return KEY_DOWN;
-	    case VK_NEXT: return KEY_NPAGE;
-	    case VK_INSERT: return KEY_IC;
-	    case VK_DELETE: return KEY_DC;
-	    case VK_F1: return KEY_F1;
-	    case VK_F2: return KEY_F2;
-	    case VK_F3: return KEY_F3;
-	    case VK_F4: return KEY_F4;
-	    case VK_F5: return KEY_F5;
-	    case VK_F6: return KEY_F6;
-	    case VK_F7: return KEY_F7;
-	    case VK_F8: return KEY_F8;
-	    case VK_F9: return KEY_F9;
-	    case VK_F10: return KEY_F10;
-	    case VK_F11: return KEY_F11;
-	    case VK_F12: return KEY_F12;
+    {
+      case VK_HOME: return KEY_HOME;
+      case VK_UP: return KEY_UP;
+      case VK_PRIOR: return KEY_PPAGE;
+      case VK_LEFT: return KEY_LEFT;
+      case VK_RIGHT: return KEY_RIGHT;
+      case VK_END: return KEY_END;
+      case VK_DOWN: return KEY_DOWN;
+      case VK_NEXT: return KEY_NPAGE;
+      case VK_INSERT: return KEY_IC;
+      case VK_DELETE: return KEY_DC;
+      case VK_F1: return KEY_F1;
+      case VK_F2: return KEY_F2;
+      case VK_F3: return KEY_F3;
+      case VK_F4: return KEY_F4;
+      case VK_F5: return KEY_F5;
+      case VK_F6: return KEY_F6;
+      case VK_F7: return KEY_F7;
+      case VK_F8: return KEY_F8;
+      case VK_F9: return KEY_F9;
+      case VK_F10: return KEY_F10;
+      case VK_F11: return KEY_F11;
+      case VK_F12: return KEY_F12;
 #ifndef _WIN32
             case VK_SUBTRACT: return '-'; // numpad -
             case VK_ADD: return '+';
@@ -208,21 +185,21 @@ static LRESULT xlateKey(int msg, WPARAM wParam, LPARAM lParam)
             case (32768|VK_RETURN): return VK_RETURN;
 #endif
     }
-    
+
     switch (wParam)
     {
       case VK_RETURN: case VK_BACK: case VK_TAB: case VK_ESCAPE: return wParam;
       case VK_CONTROL: break;
-    
+
       default:
-        if(GetAsyncKeyState(VK_CONTROL)&0x8000)
+        if ((GetAsyncKeyState(VK_CONTROL)&0x8000) && !(GetAsyncKeyState(VK_MENU)&0x8000))
         {
-          if (wParam>='a' && wParam<='z') 
+          if (wParam>='a' && wParam<='z')
           {
             wParam += 1-'a';
             return wParam;
           }
-          if (wParam>='A' && wParam<='Z') 
+          if (wParam>='A' && wParam<='Z')
           {
             wParam += 1-'A';
             return wParam;
@@ -232,19 +209,19 @@ static LRESULT xlateKey(int msg, WPARAM wParam, LPARAM lParam)
         }
     }
   }
-    
-#ifdef _WIN32 // todo : fix for nonwin32
+
+#ifdef _WIN32
   if (msg == WM_CHAR)
   {
     if(wParam>=32) return wParam;
-  }  
+  }
 #else
   //osx/linux
   if (wParam >= 32)
   {
     if (!(GetAsyncKeyState(VK_SHIFT)&0x8000))
     {
-      if (wParam>='A' && wParam<='Z') 
+      if (wParam>='A' && wParam<='Z')
       {
         if ((GetAsyncKeyState(VK_LWIN)&0x8000)) wParam -= 'A'-1;
         else
@@ -253,7 +230,7 @@ static LRESULT xlateKey(int msg, WPARAM wParam, LPARAM lParam)
     }
     return wParam;
   }
-      
+
 #endif
   return ERR;
 }
@@ -267,7 +244,7 @@ static void m_reinit_framebuffer(win32CursesCtx *ctx)
     RECT r;
 
     GetClientRect(ctx->m_hwnd,&r);
-    
+
     ctx->lines=r.bottom / ctx->m_font_h;
     ctx->cols=r.right / ctx->m_font_w;
     if (ctx->lines<1) ctx->lines=1;
@@ -289,7 +266,7 @@ static void m_reinit_framebuffer(win32CursesCtx *ctx)
 #define WM_MOUSEWHEEL 0x20A
 #endif
 
-LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
+LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
   win32CursesCtx *ctx = (win32CursesCtx*)GetWindowLongPtr(hwnd,GWLP_USERDATA);
 
@@ -304,16 +281,17 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
   if (Scroll_Message > 0 && uMsg == (UINT)Scroll_Message)
   {
     uMsg=WM_MOUSEWHEEL;
-    wParam<<=16; 
+    wParam<<=16;
   }
 #endif
 
   if (ctx) switch (uMsg)
   {
-	case WM_DESTROY:
-		ctx->m_hwnd=0;
-	return 0;
-  case WM_CHAR: case WM_KEYDOWN: 
+  case WM_DESTROY:
+    ctx->m_hwnd=0;
+  return 0;
+  case WM_CHAR:
+  case WM_KEYDOWN:
 
 #ifdef __APPLE__
         {
@@ -337,26 +315,28 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
         ctx->m_kb_queue[(ctx->m_kb_queue_pos + ctx->m_kb_queue_valid++) & (qsize-1)] = a;
       }
     }
+  return 0;
   case WM_KEYUP:
   return 0;
-	case WM_GETMINMAXINFO:
-	      {
-	        LPMINMAXINFO p=(LPMINMAXINFO)lParam;
-	        p->ptMinTrackSize.x = 160;
-	        p->ptMinTrackSize.y = 120;
-	      }
-	return 0;
-	case WM_SIZE:
-		if (wParam != SIZE_MINIMIZED)
-		{
-			m_reinit_framebuffer(ctx);
+  case WM_GETMINMAXINFO:
+        {
+          LPMINMAXINFO p=(LPMINMAXINFO)lParam;
+          p->ptMinTrackSize.x = 160;
+          p->ptMinTrackSize.y = 120;
+        }
+  return 0;
+  case WM_SIZE:
+    if (wParam != SIZE_MINIMIZED)
+    {
+      m_reinit_framebuffer(ctx);
       if (ctx->do_update) ctx->do_update(ctx);
-			else ctx->need_redraw|=1;
-		}
-	return 0;
+      else ctx->need_redraw|=1;
+    }
+  return 0;
   case WM_RBUTTONDOWN:
   case WM_LBUTTONDOWN:
     SetFocus(hwnd);
+    WDL_FALLTHROUGH;
   case WM_LBUTTONUP:
   case WM_RBUTTONUP:
   case WM_CAPTURECHANGED:
@@ -372,7 +352,7 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
       else if (a>=0 && *ctx->fontsize_ptr < 64) (*ctx->fontsize_ptr)++;
       else return 1;
 
-      if (ctx->mOurFont) 
+      if (ctx->mOurFont)
       {
         DeleteObject(ctx->mOurFont);
         ctx->mOurFont=NULL;
@@ -407,9 +387,10 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
       else if (p.y < 1 || p.y >= ctx->lines-1) SetCursor(LoadCursor(NULL, IDC_ARROW));
       else if (p.y >= paney[0] && p.y < paney[0]+paneh[0] && p.x >= scrollw[0]) SetCursor(LoadCursor(NULL, IDC_ARROW));
       else if (p.y >= paney[1] && p.y < paney[1]+paneh[1] && p.x >= scrollw[1]) SetCursor(LoadCursor(NULL, IDC_ARROW));
-      else SetCursor(LoadCursor(NULL, IDC_IBEAM));   
-    return TRUE;     
-  }
+      else SetCursor(LoadCursor(NULL, IDC_IBEAM));
+      return TRUE;
+    }
+  return FALSE;
 
 #ifdef _WIN32
   case WM_GETDLGCODE:
@@ -424,13 +405,14 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
     {
       const char la = ctx->cursor_state;
       ctx->cursor_state = (ctx->cursor_state+1)%CURSOR_BLINK_TIMER_ZEROEVERY;
+      if (!ctx->cursor_state && GetFocus() != hwnd) ctx->cursor_state=1;
 
       const int *tab = ctx->user_colortab ? ctx->user_colortab : curses_win32_global_user_colortab;
       if (tab && tab[0] != ctx->user_colortab_lastfirstval)
       {
-	m_reinit_framebuffer(ctx);
+  m_reinit_framebuffer(ctx);
         if (ctx->do_update) ctx->do_update(ctx);
-	else ctx->need_redraw|=1;
+  else ctx->need_redraw|=1;
       }
       else if (!!ctx->cursor_state != !!la)
       {
@@ -443,10 +425,13 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
       // this only is called on osx or from standalone, it seems, since on win32 ctx isnt set up yet
       ctx->m_hwnd=hwnd;
       #ifndef _WIN32
-	m_reinit_framebuffer(ctx);
-	ctx->need_redraw|=1;
+  m_reinit_framebuffer(ctx);
+  ctx->need_redraw|=1;
       #endif
       SetTimer(hwnd,CURSOR_BLINK_TIMER,CURSOR_BLINK_TIMER_MS,NULL);
+#if !defined(_WIN32) && !defined(__APPLE__)
+      SetProp(hwnd,"SWELL_IME_ENABLE",(HANDLE)(INT_PTR)1);
+#endif
     return 0;
     case WM_ERASEBKGND:
     return 1;
@@ -492,30 +477,30 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
 
             RECT r = ps.rcPaint;
             doFontCalc(ctx,ps.hdc);
-            
+
             HGDIOBJ oldf=SelectObject(hdc,ctx->mOurFont);
             int y,ypos;
-			      int lattr=-1;
+            int lattr=-1;
 #ifdef _WIN32
             SetTextAlign(hdc,TA_TOP|TA_LEFT);
 #endif
             const win32CursesFB *ptr=(const win32CursesFB*)ctx->m_framebuffer;
             RECT updr=r;
 
-			      r.left /= ctx->m_font_w;
-			      r.top /= ctx->m_font_h;
-			      r.bottom += ctx->m_font_h-1;
-			      r.bottom /= ctx->m_font_h;
-			      r.right += ctx->m_font_w-1;
-			      r.right /= ctx->m_font_w;
-            
-			      if (r.top < 0) r.top=0;
-			      if (r.bottom > ctx->lines) r.bottom=ctx->lines;
-			      if (r.left < 0) r.left=0;
+            r.left /= ctx->m_font_w;
+            r.top /= ctx->m_font_h;
+            r.bottom += ctx->m_font_h-1;
+            r.bottom /= ctx->m_font_h;
+            r.right += ctx->m_font_w-1;
+            r.right /= ctx->m_font_w;
+
+            if (r.top < 0) r.top=0;
+            if (r.bottom > ctx->lines) r.bottom=ctx->lines;
+            if (r.left < 0) r.left=0;
                               if (r.right > ctx->cols) r.right=ctx->cols;
 
-			      ypos = r.top * ctx->m_font_h;
-			      ptr += (r.top * ctx->cols);
+            ypos = r.top * ctx->m_font_h;
+            ptr += (r.top * ctx->cols);
 
 
             HBRUSH bgbrushes[COLOR_PAIRS << NUM_ATTRBITS];
@@ -529,38 +514,39 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
               ctx->cursor_state=0;
               cstate=1;
             }
-                    
+
             if (ctx->m_framebuffer) for (y = r.top; y < r.bottom; y ++, ypos+=ctx->m_font_h, ptr += ctx->cols)
             {
               int x = r.left,xpos = r.left * ctx->m_font_w;
 
-				      const win32CursesFB *p = ptr + r.left;
+              const win32CursesFB *p = ptr + r.left;
 
               int defer_blanks=0;
 
-              int right=r.right;              
+              int right=r.right;
               if (y >= paney[0] && y < paney[0]+paneh[0])
               {
                 right=wdl_min(right, ctx->cols-ctx->drew_scrollbar[0]);
               }
-              else if (y >= paney[1] && y < paney[1]+paneh[1]) 
+              else if (y >= paney[1] && y < paney[1]+paneh[1])
               {
                 right=wdl_min(right,  ctx->cols-ctx->drew_scrollbar[1]);
               }
-              
+
               for (;; x ++, xpos+=ctx->m_font_w, p ++)
               {
-                wchar_t c=' ';
-                int attr=0; 
-                
+                int c=' ';
+                int attr=0;
+
                 if (x < right)
                 {
-                  c=p->c;
-                  attr=p->attr;
+                  c = *p;
+                  attr = c >> 24;
+                  c &= 0xFFFFFF;
                 }
 
                 const bool isCursor = cstate && y == ctx->m_cursor_y && x == ctx->m_cursor_x;
-                const bool isNotBlank = c>=128 || (isprint(c) && !isspace(c));
+                const bool isNotBlank = c>=128 || (isprint_safe(c) && !isspace_safe(c));
 
                 if (defer_blanks > 0 && (isNotBlank || isCursor || attr != lattr || x>=right))
                 {
@@ -571,25 +557,38 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
 
                 if (x>=right) break;
 
-						    if (isCursor && ctx->cursor_type == WIN32_CURSES_CURSOR_TYPE_BLOCK)
-						    {
-						      SetTextColor(hdc,ctx->colortab[attr&((COLOR_PAIRS << NUM_ATTRBITS)-1)][1]);
-						      SetBkColor(hdc,ctx->colortab[attr&((COLOR_PAIRS << NUM_ATTRBITS)-1)][0]);
+                if (isCursor && ctx->cursor_type == WIN32_CURSES_CURSOR_TYPE_BLOCK)
+                {
+                  SetTextColor(hdc,ctx->colortab[attr&((COLOR_PAIRS << NUM_ATTRBITS)-1)][1]);
+                  SetBkColor(hdc,ctx->colortab[attr&((COLOR_PAIRS << NUM_ATTRBITS)-1)][0]);
                   lattr = -1;
-						    }
-				        else 
+                }
+                else
                 if (attr != lattr)
-				        {
-						      SetTextColor(hdc,ctx->colortab[attr&((COLOR_PAIRS << NUM_ATTRBITS)-1)][0]);
-						      SetBkColor(hdc,ctx->colortab[attr&((COLOR_PAIRS << NUM_ATTRBITS)-1)][1]);
-					        lattr=attr;
-				        }
+                {
+                  SetTextColor(hdc,ctx->colortab[attr&((COLOR_PAIRS << NUM_ATTRBITS)-1)][0]);
+                  SetBkColor(hdc,ctx->colortab[attr&((COLOR_PAIRS << NUM_ATTRBITS)-1)][1]);
+                  lattr=attr;
+                }
 
                 if (isNotBlank||isCursor)
                 {
                   #ifdef _WIN32
                     int txpos = xpos;
-                    TextOutW(hdc,txpos,ypos,isNotBlank ? &c : L" ",1);
+                    if (c >= 0x10000 && c < 0x10FFFF)
+                    {
+                      WCHAR tmp[2];
+                      tmp[0] = 0xD800 + (((c-0x10000)>>10)&0x3FF);
+                      tmp[1] = 0xDC00 + (((c-0x10000)&0x3FF));
+                      const int max_charw = ctx->m_font_w, max_charh = ctx->m_font_h;
+                      RECT tr={xpos,ypos,xpos+max_charw, ypos+max_charh};
+                      DrawTextW(hdc,tmp,2,&tr,DT_LEFT|DT_TOP|DT_NOPREFIX|DT_NOCLIP);
+                    }
+                    else
+                    {
+                      WCHAR cc = (WCHAR)c;
+                      TextOutW(hdc,txpos,ypos,isNotBlank ? &cc : L" ",1);
+                    }
                   #else
                     const int max_charw = ctx->m_font_w, max_charh = ctx->m_font_h;
                     RECT tr={xpos,ypos,xpos+max_charw, ypos+max_charh};
@@ -604,12 +603,17 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
                     {
                       FillRect(hdc,&tr,br);
                     }
-                    char tmp[16]={c,0};
+                    char tmp[16];
                     if (c >= 128)
                     {
                       WDL_MakeUTFChar(tmp,c,sizeof(tmp));
                     }
-                    DrawText(hdc,isNotBlank ? tmp : " ",-1,&tr,DT_LEFT|DT_TOP|DT_NOPREFIX|DT_NOCLIP);
+                    else
+                    {
+                      tmp[0]=isNotBlank ? (char)c : ' ';
+                      tmp[1]=0;
+                    }
+                    DrawText(hdc,tmp,-1,&tr,DT_LEFT|DT_TOP|DT_NOPREFIX|DT_NOCLIP);
                   #endif
 
                   if (isCursor && ctx->cursor_type != WIN32_CURSES_CURSOR_TYPE_BLOCK)
@@ -625,7 +629,7 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
                     DeleteObject(br);
                   }
                 }
-                else 
+                else
                 {
                   defer_blanks++;
                 }
@@ -637,7 +641,7 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
 
             int anyscrollw=wdl_max(ctx->drew_scrollbar[0], ctx->drew_scrollbar[1]);
             if (anyscrollw && updr.right >= ex-anyscrollw*ctx->m_font_w)
-            {              
+            {
               HBRUSH sb1=CreateSolidBrush(RGB(128,128,128));
               HBRUSH sb2=CreateSolidBrush(RGB(96, 96, 96));
               int i;
@@ -660,7 +664,7 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
               DeleteObject(sb1);
               DeleteObject(sb2);
             }
-      
+
             ex -= ctx->m_font_w;
             if (updr.right >= ex)
             {
@@ -688,7 +692,7 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
               {
                 if (y < topmarg || y>=bm1 || (y<div1b && y >= div1a))
                 {
-                  const int attr = ctx->m_framebuffer ? ctx->m_framebuffer[(y+1) * ctx->cols - 1].attr : 0; // last attribute of line
+                  const int attr = ctx->m_framebuffer ? (ctx->m_framebuffer[(y+1) * ctx->cols - 1]>>24) : 0; // last attribute of line
 
                   const int yp = y * fonth;
                   RECT tr = { wdl_max(ex,updr.left), wdl_max(yp,updr.top), updr.right, wdl_min(yp+fonth,updr.bottom) };
@@ -712,7 +716,11 @@ LRESULT CALLBACK cursesWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
       }
     return 0;
   }
+#ifdef _WIN32
+  return DefWindowProcW(hwnd,uMsg,wParam,lParam);
+#else
   return DefWindowProc(hwnd,uMsg,wParam,lParam);
+#endif
 }
 
 static void doFontCalc(win32CursesCtx *ctx, HDC hdcIn)
@@ -723,7 +731,7 @@ static void doFontCalc(win32CursesCtx *ctx, HDC hdcIn)
   if (!hdc) hdc = GetDC(ctx->m_hwnd);
 
   if (!hdc) return;
-   
+
   ctx->need_redraw&=~2;
 
   HGDIOBJ oldf=SelectObject(hdc,ctx->mOurFont);
@@ -732,7 +740,7 @@ static void doFontCalc(win32CursesCtx *ctx, HDC hdcIn)
   ctx->m_font_h=tm.tmHeight;
   ctx->m_font_w=tm.tmAveCharWidth;
   SelectObject(hdc,oldf);
-  
+
   if (hdc != hdcIn) ReleaseDC(ctx->m_hwnd,hdc);
 
 }
@@ -743,11 +751,7 @@ void reInitializeContext(win32CursesCtx *ctx)
 
   if (!ctx->mOurFont) ctx->mOurFont = CreateFont(
       ctx->fontsize_ptr ? *ctx->fontsize_ptr :
-#ifdef _WIN32
-                                                 16,
-#else
-                                                14,
-#endif
+                        16,
                         0, // width
                         0, // escapement
                         0, // orientation
@@ -768,6 +772,7 @@ void reInitializeContext(win32CursesCtx *ctx)
 #else
                                                  0,
 #endif
+                        curses_win32_global_font_face_name ? curses_win32_global_font_face_name :
                         "Courier New");
 
   ctx->need_redraw|=2;
@@ -804,6 +809,35 @@ void __endwin(win32CursesCtx *ctx)
   }
 }
 
+static int curses_get_char(win32CursesCtx *ctx, int peek)
+{
+  if (ctx->m_kb_queue_valid)
+  {
+    const int qsize = sizeof(ctx->m_kb_queue)/sizeof(ctx->m_kb_queue[0]);
+    int a = ctx->m_kb_queue[ctx->m_kb_queue_pos & (qsize-1)];
+    int sz = 1;
+#ifdef _WIN32
+    if (a >= 0xD800 && a <= 0xD800 + 0x3FF)
+    {
+      if (ctx->m_kb_queue_valid >= 2)
+      {
+        int b = ctx->m_kb_queue[(ctx->m_kb_queue_pos+1) & (qsize-1)];
+        if (b >= 0xDC00 && b < 0xDC00 + 0x3FF)
+        {
+          sz++;
+          a = 0x10000 + ((a-0xD800)<<10) + (b - 0xDC00);
+        }
+      }
+      else if (peek) return -1; // wait for surrogate pair
+    }
+#endif
+    if (peek) return a;
+    ctx->m_kb_queue_pos+=sz;
+    ctx->m_kb_queue_valid-=sz;
+    return a;
+  }
+  return -1;
+}
 
 int curses_getch(win32CursesCtx *ctx)
 {
@@ -815,29 +849,23 @@ int curses_getch(win32CursesCtx *ctx)
     MSG msg;
     if (ctx->want_getch_runmsgpump>1)
     {
-      while(!ctx->m_kb_queue_valid && GetMessage(&msg,NULL,0,0))
+      while (curses_get_char(ctx, 1) == -1 && GetMessageW(&msg,NULL,0,0))
       {
         TranslateMessage(&msg);
-        DispatchMessage(&msg);
+        DispatchMessageW(&msg);
       }
     }
-    else while(PeekMessage(&msg,NULL,0,0,PM_REMOVE))
+    else while (PeekMessageW(&msg,NULL,0,0,PM_REMOVE))
     {
       TranslateMessage(&msg);
-      DispatchMessage(&msg);
+      DispatchMessageW(&msg);
     }
   }
 #endif
 
-  if (ctx->m_kb_queue_valid)
-  {
-    const int qsize = sizeof(ctx->m_kb_queue)/sizeof(ctx->m_kb_queue[0]);
-    const int a = ctx->m_kb_queue[ctx->m_kb_queue_pos & (qsize-1)];
-    ctx->m_kb_queue_pos++;
-    ctx->m_kb_queue_valid--;
-    return a;
-  }
-  
+  int a = curses_get_char(ctx, 0);
+  if (a >= 0) return a;
+
   if (ctx->need_redraw&1)
   {
     ctx->need_redraw&=~1;
@@ -883,13 +911,13 @@ void curses_registerChildClass(HINSTANCE hInstance)
 #ifdef _WIN32
   if (!m_regcnt++)
   {
-	  WNDCLASS wc={CS_DBLCLKS,};	
-	  wc.lpfnWndProc = cursesWindowProc;
-    wc.hInstance = hInstance;	
-	  wc.hCursor = LoadCursor(NULL,IDC_ARROW);
-	  wc.lpszClassName = WIN32CURSES_CLASS_NAME;
+    WNDCLASSW wc={CS_DBLCLKS,};
+    wc.lpfnWndProc = cursesWindowProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursor(NULL,IDC_ARROW);
+    wc.lpszClassName = LWIN32CURSES_CLASS_NAME;
 
-    RegisterClass(&wc);
+    RegisterClassW(&wc);
   }
 #endif
 }
@@ -902,15 +930,16 @@ HWND curses_ControlCreator(HWND parent, const char *cname, int idx, const char *
   {
     hw=CreateDialog(NULL,0,parent,(DLGPROC)cursesWindowProc);
   }
-  
+
   if (hw)
   {
+    SWELL_SetClassName(hw,WIN32CURSES_CLASS_NAME);
     SetWindowLong(hw,GWL_ID,idx);
     SetWindowPos(hw,HWND_TOP,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
     ShowWindow(hw,SW_SHOWNA);
     return hw;
   }
-  
+
   return 0;
 }
 
@@ -921,13 +950,13 @@ HWND curses_CreateWindow(HINSTANCE hInstance, win32CursesCtx *ctx, const char *t
   if (!ctx) return NULL;
 #ifdef _WIN32
  ctx->m_hwnd = CreateWindowEx(0,WIN32CURSES_CLASS_NAME, title,WS_CAPTION|WS_MAXIMIZEBOX|WS_MINIMIZEBOX|WS_SIZEBOX|WS_SYSMENU,
-					CW_USEDEFAULT,CW_USEDEFAULT,640,480,
-					NULL, NULL,hInstance,NULL);
+          CW_USEDEFAULT,CW_USEDEFAULT,640,480,
+          NULL, NULL,hInstance,NULL);
 #else
   ctx->m_hwnd = CreateDialog(NULL,0,NULL,(DLGPROC)cursesWindowProc);
-  
+
 #endif
- if (ctx->m_hwnd) 
+ if (ctx->m_hwnd)
  {
    curses_setWindowContext(ctx->m_hwnd,ctx);
    ShowWindow(ctx->m_hwnd,SW_SHOW);

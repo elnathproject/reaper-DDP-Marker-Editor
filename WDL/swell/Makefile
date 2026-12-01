@@ -6,35 +6,84 @@
 ARCH := $(shell uname -m)
 UNAME_S := $(shell uname -s)
 
+ifeq ($(ARCH), aarch64)
+  ifeq ($(shell $(CC) -dumpmachine | cut -f 1 -d -), arm)
+    # helper for armv7l userspace on aarch64 cpu
+    ARCH := armv7l
+  endif
+endif
+
 PKG_CONFIG = pkg-config
 
-CFLAGS = -pipe -fvisibility=hidden -fno-math-errno -fPIC -DPIC -Wall -Wshadow -Wno-unused-function -Wno-multichar -Wno-unused-result
+COMPILER=GCC
+
+CFLAGS = -pipe -fvisibility=hidden -fno-math-errno -fPIC -DPIC -Wall -Wshadow -Wno-unused-function -Wno-multichar -Wtype-limits -Wno-unused-value -fstrict-aliasing
+
+CFLAGS += -DSWELL_MAKING_DYLIB
 
 ifeq ($(UNAME_S),Darwin)
   CFLAGS += -Wno-unused-private-field -DSWELL_FORCE_GENERIC
   DLL_EXT=.dylib
+  COMPILER=CLANG
 else
   DLL_EXT=.so
+  CFLAGS += -D_FILE_OFFSET_BITS=64
 endif
 
-ifndef ALLOW_WARNINGS
+ifeq ($(COMPILER),CLANG)
+  CC = clang
+  CXX = clang++
+endif
+
+ifeq ($(COMPILER),ICC)
+  CC = icc
+  CXX = icpc
+  CFLAGS += -D__PURE_SYS_C99_HEADERS__
+else
+  CFLAGS +=  -Wno-unused-result
+endif
+
+ifeq ($(COMPILER),GCC)
+  GCC_VER := $(shell $(CXX) --version|head -n 1| sed 's/.* \([0-9][0-9]*\)[.].*/\1/' )
+  GCC_GT_11 := $(shell [ "$(GCC_VER)" -gt 11 ] && echo true )
+  ifeq ($(GCC_GT_11),true)
+    # false positive in gcc 12/13
+    CFLAGS += -Wno-dangling-pointer
+  endif
+endif
+
+ifdef DISALLOW_WARNINGS
   CFLAGS += -Werror
 endif
 ifndef DEPRECATED_WARNINGS
   CFLAGS +=  -Wno-deprecated-declarations
 endif
 
-ifneq ($(filter arm%,$(ARCH)),)
-  CFLAGS += -fsigned-char -marm
+ifeq ($(ARCH),arm64)
+  CFLAGS += -fsigned-char
+else
+  ifneq ($(filter arm%,$(ARCH)),)
+    CFLAGS += -fsigned-char -marm
+  endif
+  ifeq ($(ARCH),aarch64)
+    CFLAGS += -fsigned-char
+  endif
 endif
 
+ifeq ($(COMPILER),CLANG)
+  CFLAGS += -Wbitwise-instead-of-logical
+endif
 
 ifdef DEBUG
 CFLAGS += -O0 -g -D_DEBUG
 else
 CFLAGS += -O2 -DNDEBUG
-  ifneq ($(UNAME_S),Darwin)
-    CFLAGS += -s
+  ifdef DEBUG_INFO
+    CFLAGS += -g
+  else
+    ifneq ($(COMPILER),CLANG)
+      CFLAGS += -s
+    endif
   endif
 endif
 
@@ -63,15 +112,23 @@ ifndef NOGDK
   ifdef GDK2
     CFLAGS += -DSWELL_TARGET_GDK=2 $(shell $(PKG_CONFIG) --cflags gdk-2.0)
     ifndef PRELOAD_GDK
-      LINKEXTRA += $(shell $(PKG_CONFIG) --libs gdk-2.0)
+      LINKEXTRA += $(shell $(PKG_CONFIG) --libs gdk-2.0 gio-2.0)
     else
       LINKEXTRA += -lX11 -lXi
       CFLAGS += -DSWELL_PRELOAD="libgdk-x11-2.0.so.0"
     endif
   else
-    CFLAGS += -DSWELL_TARGET_GDK=3 $(shell $(PKG_CONFIG) --cflags gdk-3.0)
+    ifndef SWELL_GDK_ONLY
+      CFLAGS += -DSWELL_TARGET_GDK=3 $(shell $(PKG_CONFIG) --cflags gtk+-3.0) -DSWELL_SUPPORT_GTK
+    else
+      CFLAGS += -DSWELL_TARGET_GDK=3 $(shell $(PKG_CONFIG) --cflags gdk-3.0)
+    endif
     ifndef PRELOAD_GDK
-      LINKEXTRA += $(shell $(PKG_CONFIG) --libs gdk-3.0)
+      ifndef SWELL_GDK_ONLY
+        LINKEXTRA += $(shell $(PKG_CONFIG) --libs gtk+-3.0)
+      else
+        LINKEXTRA += $(shell $(PKG_CONFIG) --libs gdk-3.0 gio-2.0)
+      endif
     else
       LINKEXTRA += -lX11 -lXi
       CFLAGS += -DSWELL_PRELOAD="libgdk-3.so.0"
@@ -81,10 +138,18 @@ ifndef NOGDK
   OBJS += $(LICE_OBJS)
 
   ifndef NOFREETYPE
-    CFLAGS += -DSWELL_FREETYPE $(shell freetype-config --cflags)
+    CFLAGS += -DSWELL_FREETYPE $(shell $(PKG_CONFIG) --cflags freetype2)
     ifndef PRELOAD_GDK
-      LINKEXTRA += $(shell freetype-config --libs)
+      LINKEXTRA += $(shell $(PKG_CONFIG) --libs freetype2)
     endif
+    ifndef NOFONTCONFIG
+      CFLAGS += -DSWELL_FONTCONFIG
+      LINKEXTRA += -lfontconfig
+    endif
+  endif
+  LINKEXTRA += -lGL
+  ifdef PRELOAD_GDK
+    LINKEXTRA += -Wl,-z,lazy
   endif
 endif
 
@@ -120,4 +185,4 @@ libSwell.colortheme: swell-gdi-generic.cpp $(SWELL_HEADERS)
 	./make-theme > libSwell.colortheme
 
 clean: 
-	-rm $(OBJS) libSwell$(DLL_EXT) make-theme libSwell.colortheme
+	-rm -f -- $(OBJS) libSwell$(DLL_EXT) make-theme libSwell.colortheme

@@ -30,6 +30,35 @@
 
 #define NSRECTSET_RECT NSRect
 
+#import <objc/objc-runtime.h>
+
+#include "swell-internal.h"
+
+#ifndef SWELL_NO_METAL
+#undef min
+#undef max
+#ifdef __SSE__
+#include <simd/simd.h>
+#endif
+#import <QuartzCore/CAMetalLayer.h>
+#import <Metal/Metal.h>
+#include "../assocarray.h"
+
+#ifdef __SSE__
+// for SWELL_fastDoubleUpImage
+#include <xmmintrin.h>
+#endif
+
+#define LIMIT_METAL_BOUNDS_SIZE(sz) \
+    if ((sz).width > 16384.0) (sz).width = 16384.0; \
+    if ((sz).height > 16384.0) (sz).height = 16384.0;
+
+static id __class_CAMetalLayer, __class_MTLTextureDescriptor;
+static id<MTLDevice> (*__MTLCreateSystemDefaultDevice)(void);
+static id<MTLDevice> (*__CGDirectDisplayCopyCurrentMetalDevice)(CGDirectDisplayID);
+
+#endif
+
 @interface NSRectSet : NSObject
 {
   struct CGRect _bounds;
@@ -70,6 +99,9 @@
 - (void) setRectSetBeingDrawn:(NSRectSet *)rs forView:(NSView *)v;
 @end
 
+@interface NSView (swell_internals)
+-(void)_recursiveDisplayRectIfNeededIgnoringOpacity:(NSRect)rect isVisibleRect:(BOOL)vr rectIsVisibleRectForView:(NSView*)view topView:(NSView *)v2;
+@end
 
 #undef NSRECTSET_RECT 
 
@@ -80,14 +112,8 @@
 
 static HMENU g_swell_defaultmenu,g_swell_defaultmenumodal;
 
-void (*SWELL_DDrop_onDragLeave)();
-void (*SWELL_DDrop_onDragOver)(POINT pt);
-void (*SWELL_DDrop_onDragEnter)(void *hGlobal, POINT pt);
-const char* (*SWELL_DDrop_getDroppedFileTargetPath)(const char* extension);
-
 bool SWELL_owned_windows_levelincrease=false;
 
-#include "swell-internal.h"
 #include "../wdlstring.h"
 #include "../wdlcstring.h"
 
@@ -106,8 +132,12 @@ char g_swell_nomiddleman_cocoa_override=0; // -1 to disable, 1 to force
 
 static BOOL useNoMiddleManCocoa() 
 { 
+#ifdef __ppc__
+  return false;
+#else
   const int v = SWELL_GetOSXVersion();
   return v >= 0x1050 && (g_swell_nomiddleman_cocoa_override ? (g_swell_nomiddleman_cocoa_override>0) : v < 0x10a0);
+#endif
 }
 
 void updateWindowCollection(NSWindow *w)
@@ -120,77 +150,65 @@ void updateWindowCollection(NSWindow *w)
   }
 }
 
-static void DrawSwellViewRectImpl(SWELL_hwndChild *view, NSRect rect, HDC hdc);
+static void DrawSwellViewRectImpl(SWELL_hwndChild *view, NSRect rect, HDC hdc, bool isMetal=false);
 static void swellRenderOptimizely(int passflags, SWELL_hwndChild *view, HDC hdc, BOOL doforce, WDL_PtrList<void> *needdraws, const NSRect *rlist, NSInteger rlistcnt, int draw_xlate_x, int draw_xlate_y, bool iscv, NSView *rlist_coordview);
 
-static LRESULT SWELL_SendMouseMessage(NSView *slf, int msg, NSEvent *event);
+static LRESULT SWELL_SendMouseMessage(SWELL_hwndChild *slf, int msg, NSEvent *event);
 static LRESULT SWELL_SendMouseMessageImpl(SWELL_hwndChild *slf, int msg, NSEvent *theEvent)
 {
- 
   NSView *capv=(NSView *)GetCapture();
   if (capv && capv != slf && [capv window] == [slf window] && [capv isKindOfClass:[SWELL_hwndChild class]])
     return SWELL_SendMouseMessage((SWELL_hwndChild*)capv,msg,theEvent);
-  
+
   if (slf->m_hashaddestroy||!slf->m_wndproc) return -1;
-  
-  NSPoint swellProcessMouseEvent(int msg, NSView *view, NSEvent *event);
-  
-  NSPoint pt = swellProcessMouseEvent(msg,slf,theEvent);
-  unsigned short xpos=(int)floor(pt.x);
-  unsigned short ypos=(int)floor(pt.y);
-  
-  LRESULT htc=HTCLIENT;
-  if (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL && !capv) 
-  { 
-    DWORD p=GetMessagePos(); 
-    htc=slf->m_wndproc((HWND)slf,WM_NCHITTEST,0,p); 
-    if (slf->m_hashaddestroy||!slf->m_wndproc) return -1; // if somehow WM_NCHITTEST destroyed us, bail
-    
-    if (htc!=HTCLIENT) 
-    { 
-      if (msg==WM_MOUSEMOVE) return slf->m_wndproc((HWND)slf,WM_NCMOUSEMOVE,htc,p); 
-      if (msg==WM_LBUTTONUP) return slf->m_wndproc((HWND)slf,WM_NCLBUTTONUP,htc,p); 
-      if (msg==WM_LBUTTONDOWN) return slf->m_wndproc((HWND)slf,WM_NCLBUTTONDOWN,htc,p); 
-      if (msg==WM_LBUTTONDBLCLK) return slf->m_wndproc((HWND)slf,WM_NCLBUTTONDBLCLK,htc,p); 
-      if (msg==WM_RBUTTONUP) return slf->m_wndproc((HWND)slf,WM_NCRBUTTONUP,htc,p); 
-      if (msg==WM_RBUTTONDOWN) return slf->m_wndproc((HWND)slf,WM_NCRBUTTONDOWN,htc,p); 
-      if (msg==WM_RBUTTONDBLCLK) return slf->m_wndproc((HWND)slf,WM_NCRBUTTONDBLCLK,htc,p); 
-      if (msg==WM_MBUTTONUP) return slf->m_wndproc((HWND)slf,WM_NCMBUTTONUP,htc,p); 
-      if (msg==WM_MBUTTONDOWN) return slf->m_wndproc((HWND)slf,WM_NCMBUTTONDOWN,htc,p); 
-      if (msg==WM_MBUTTONDBLCLK) return slf->m_wndproc((HWND)slf,WM_NCMBUTTONDBLCLK,htc,p); 
-    } 
-  } 
-  
-  int l=0;
+
   if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)
   {
+    const LONG p = NSPOINT_TO_LONG([[theEvent window] convertBaseToScreen:[theEvent locationInWindow]]);
     float dw = (msg == WM_MOUSEWHEEL ? [theEvent deltaY] : [theEvent deltaX]);
-    //if (!dy) dy=[theEvent deltaX]; // shift+mousewheel sends deltaX instead of deltaY
-    l = (int)(dw*60.0);
-    l <<= 16;
-    
-    // put todo: modifiers into low word of l?
-    
-    POINT p;
-    GetCursorPos(&p);
-    return slf->m_wndproc((HWND)slf,msg,l,(p.x&0xffff) + (p.y<<16));
+    int l = MAKELONG(0, (int)(dw*60.0));
+    return slf->m_wndproc((HWND)slf,msg,l,p);
   }
 
-  LRESULT ret=slf->m_wndproc((HWND)slf,msg,l,(xpos&0xffff) + (ypos<<16));
-  
+  LRESULT htc=HTCLIENT;
+  if (!capv)
+  {
+    const LONG p = NSPOINT_TO_LONG([[theEvent window] convertBaseToScreen:[theEvent locationInWindow]]);
+    htc=slf->m_wndproc((HWND)slf,WM_NCHITTEST,0,p);
+    if (slf->m_hashaddestroy||!slf->m_wndproc) return -1; // if somehow WM_NCHITTEST destroyed us, bail
+
+    if (htc!=HTCLIENT)
+    {
+      if (msg==WM_MOUSEMOVE) return slf->m_wndproc((HWND)slf,WM_NCMOUSEMOVE,htc,p);
+      if (msg==WM_LBUTTONUP) return slf->m_wndproc((HWND)slf,WM_NCLBUTTONUP,htc,p);
+      if (msg==WM_LBUTTONDOWN) return slf->m_wndproc((HWND)slf,WM_NCLBUTTONDOWN,htc,p);
+      if (msg==WM_LBUTTONDBLCLK) return slf->m_wndproc((HWND)slf,WM_NCLBUTTONDBLCLK,htc,p);
+      if (msg==WM_RBUTTONUP) return slf->m_wndproc((HWND)slf,WM_NCRBUTTONUP,htc,p);
+      if (msg==WM_RBUTTONDOWN) return slf->m_wndproc((HWND)slf,WM_NCRBUTTONDOWN,htc,p);
+      if (msg==WM_RBUTTONDBLCLK) return slf->m_wndproc((HWND)slf,WM_NCRBUTTONDBLCLK,htc,p);
+      if (msg==WM_MBUTTONUP) return slf->m_wndproc((HWND)slf,WM_NCMBUTTONUP,htc,p);
+      if (msg==WM_MBUTTONDOWN) return slf->m_wndproc((HWND)slf,WM_NCMBUTTONDOWN,htc,p);
+      if (msg==WM_MBUTTONDBLCLK) return slf->m_wndproc((HWND)slf,WM_NCMBUTTONDBLCLK,htc,p);
+    }
+  }
+
+  NSPoint swellProcessMouseEvent(int msg, NSView *view, NSEvent *event);
+
+  LRESULT ret=slf->m_wndproc((HWND)slf,msg,0, NSPOINT_TO_LONG(swellProcessMouseEvent(msg,slf,theEvent)));
+
   if (msg==WM_LBUTTONUP || msg==WM_RBUTTONUP || msg==WM_MOUSEMOVE || msg==WM_MBUTTONUP) {
-    if (!GetCapture() && (slf->m_hashaddestroy || !slf->m_wndproc || !slf->m_wndproc((HWND)slf,WM_SETCURSOR,(WPARAM)slf,htc | (msg<<16)))) {
+    if (!GetCapture() && (slf->m_hashaddestroy || !slf->m_wndproc || !slf->m_wndproc((HWND)slf,WM_SETCURSOR,(WPARAM)slf,MAKELONG(htc,msg)))) {
       NSCursor *arr= [NSCursor arrowCursor];
       if (GetCursor() != (HCURSOR)arr) SetCursor((HCURSOR)arr);
     }
   }
   return ret;  
 }
-static LRESULT SWELL_SendMouseMessage(NSView *slf, int msg, NSEvent *event)
+static LRESULT SWELL_SendMouseMessage(SWELL_hwndChild *slf, int msg, NSEvent *event)
 {
   if (!slf) return 0;
   [slf retain];
-  LRESULT res=SWELL_SendMouseMessageImpl((SWELL_hwndChild*)slf,msg,event);
+  LRESULT res=SWELL_SendMouseMessageImpl(slf,msg,event);
   [slf release];
   return res;
 }
@@ -230,7 +248,15 @@ void SWELL_DoDialogColorUpdates(HWND hwnd, DLGPROC d, bool isUpdate)
             SWELL_DeleteGfxContext((HDC)c);
           }
         }
-        if (buttonFg) [(NSTextField*)ch setTextColor:buttonFg]; // NSButton had this added below
+        if (buttonFg)
+        {
+          NSMutableAttributedString *attrTitle = [[NSMutableAttributedString alloc] initWithAttributedString:[(NSButton *)ch attributedTitle]];
+          NSRange range = NSMakeRange(0, [attrTitle length]);
+          [attrTitle addAttribute:NSForegroundColorAttributeName value:buttonFg range:range];
+          [attrTitle fixAttributesInRange:range];
+          [(NSButton *)ch setAttributedTitle:attrTitle];
+          [attrTitle release];
+        }
       }
       else if ([ch isKindOfClass:[NSTextField class]] || [ch isKindOfClass:[NSBox class]])
       {
@@ -288,9 +314,12 @@ void SWELL_DoDialogColorUpdates(HWND hwnd, DLGPROC d, bool isUpdate)
             {
               [[(NSBox*)ch titleCell] setTextColor:staticFg];
               //[(NSBox*)ch setBorderColor:staticFg]; // see comment at SWELL_MakeGroupBox
+              [ch setNeedsDisplay:YES];
             }
             else
             {
+              if ([ch isKindOfClass:[SWELL_TextField class]])
+                ((SWELL_TextField *)ch)->m_ctlcolor_set = true;
               [(NSTextField*)ch setTextColor:staticFg]; 
             }
           }
@@ -373,8 +402,12 @@ static SWELL_DialogResourceIndex *resById(SWELL_DialogResourceIndex *reshead, co
   return 0;
 }
 
-static void DoPaintStuff(WNDPROC wndproc, HWND hwnd, HDC hdc, NSRect *modrect)
+static void DoPaintStuff(WNDPROC wndproc, HWND hwnd, HDC hdc, NSRect *modrect, bool isMetal)
 {
+#ifdef _DEBUG
+  extern int g_swell_in_paint;
+  g_swell_in_paint++;
+#endif
   RECT r;
   GetWindowRect(hwnd,&r);
   if (r.top>r.bottom) { int tmp=r.top; r.top=r.bottom; r.bottom=tmp; }
@@ -383,14 +416,14 @@ static void DoPaintStuff(WNDPROC wndproc, HWND hwnd, HDC hdc, NSRect *modrect)
   RECT r2=r;
   r=p.rgrc[0];
 
-  wndproc(hwnd,WM_NCPAINT,(WPARAM)1,0);
+  if (!isMetal) wndproc(hwnd,WM_NCPAINT,(WPARAM)1,0);
   modrect->origin.x += r.left-r2.left;
   modrect->origin.y += r.top-r2.top;
     
   if (modrect->size.width >= 1 && modrect->size.height >= 1)
   {
     int a=0;
-    if (memcmp(&r,&r2,sizeof(r)))
+    if (!isMetal && memcmp(&r,&r2,sizeof(r)))
     {
       RECT tr;
       SWELL_PushClipRegion(hdc);
@@ -401,6 +434,10 @@ static void DoPaintStuff(WNDPROC wndproc, HWND hwnd, HDC hdc, NSRect *modrect)
     wndproc(hwnd,WM_PAINT,(WPARAM)hdc,0);
     if (a) SWELL_PopClipRegion(hdc);
   }
+  if (isMetal) wndproc(hwnd,WM_NCPAINT,(WPARAM)1,0);
+#ifdef _DEBUG
+  g_swell_in_paint--;
+#endif
 }
 
 
@@ -430,7 +467,8 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
     for (NSInteger x = kw ? -1 : 0; x < cnt; x ++)
     {
       NSWindow *wnd = x < 0 ? kw : [windows objectAtIndex:x];
-      if (wnd && [wnd isVisible])
+      if (wnd && [wnd isVisible] && HTTRANSPARENT != SendMessage((HWND)wnd, WM_NCHITTEST, 0,
+            MAKELPARAM((int)floor(screen_p.x+0.5), (int)floor(screen_p.y+0.5))))
       {
         NSRect fr=[wnd frame];
         if (screen_p.x >= fr.origin.x && screen_p.x < fr.origin.x + fr.size.width &&
@@ -489,16 +527,125 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
 
 
 
+static void SendTreeViewExpandNotification(SWELL_hwndChild *par, NSNotification *notification, int action)
+{
+  NSOutlineView *sender=[notification object];
+  NMTREEVIEW nmhdr={{(HWND)sender,(UINT_PTR)[sender tag],TVN_ITEMEXPANDING},0,};
+  SWELL_DataHold *t=[[notification userInfo] valueForKey:@"NSObject"];
+  HTREEITEM hi = t ? (HTREEITEM)[t getValue] : NULL;
+  if (hi)
+  {
+    nmhdr.action=action;
+    nmhdr.itemNew.hItem=hi;
+    nmhdr.itemNew.lParam=hi->m_param;
+  }
+  if (par->m_wndproc && !par->m_hashaddestroy)
+  {
+    par->m_wndproc((HWND)par, WM_NOTIFY, (int)[sender tag], (LPARAM)&nmhdr);
+  }
+}
+
+#ifndef SWELL_NO_METAL
+struct swell_metal_device_ctx {
+  swell_metal_device_ctx()
+  {
+    m_commandQueue = NULL;
+    m_commandBuffer = NULL;
+  }
+
+  id<MTLCommandQueue> m_commandQueue;
+  id<MTLCommandBuffer> m_commandBuffer; // only used for presentation
+
+  void present()
+  {
+    if (m_commandBuffer)
+    {
+      [m_commandBuffer commit];
+      [m_commandBuffer waitUntilCompleted];
+      [m_commandBuffer release];
+      m_commandBuffer = NULL;
+    }
+  }
+};
+static WDL_PtrKeyedArray<swell_metal_device_ctx *> s_metal_devices; // indexed by id<MTLDevice>
+static int s_metal_devicelist_updcnt;
+static bool s_mtl_in_update;
+
+@interface SWELL_MetalNotificationHandler : NSObject
+- (void)handleDisplayChanges:(NSNotification *)notification;
+@end
+
+@implementation SWELL_MetalNotificationHandler : NSObject
+- (void)handleDisplayChanges:(NSNotification *)notification
+{
+  s_metal_devicelist_updcnt++;
+}
+@end
+
+static id<MTLDevice> mtl_def_device()
+{
+  static id<MTLDevice> def;
+  if (!def && __MTLCreateSystemDefaultDevice) def = __MTLCreateSystemDefaultDevice();
+  return def;
+}
+
+#endif
+
+struct swell_dropfiles_rec
+{
+  swell_dropfiles_rec(SWELL_hwndChild *slf, HANDLE h) : view([slf retain]), buf(h) { }
+  ~swell_dropfiles_rec()
+  {
+    [view release];
+    GlobalFree(buf);
+  }
+
+  SWELL_hwndChild *view;
+  HANDLE buf;
+};
+
+static WDL_PtrList<swell_dropfiles_rec> s_dropfile_list;
+static void swell_dropfiles_timer(HWND hwnd, UINT uMsg, UINT_PTR event, DWORD t)
+{
+  KillTimer(hwnd,event);
+  WDL_PtrList<swell_dropfiles_rec> l;
+  l.SwapContentsWith(&s_dropfile_list);
+  for (int i = 0; i < l.GetSize(); i ++)
+  {
+    swell_dropfiles_rec *rec = l.Get(i);
+    [rec->view onSwellMessage:WM_DROPFILES p1:(WPARAM)rec->buf p2:0];
+    delete rec;
+  }
+}
 
 @implementation SWELL_hwndChild : NSView 
+
+- (NSMenu *)textView:(NSTextView *)view
+                menu:(NSMenu *)menu
+            forEvent:(NSEvent *)event
+             atIndex:(NSUInteger)charIndex
+{
+  return [view respondsToSelector:@selector(swellWantsContextMenu)] && ![(SWELL_TextView *)view swellWantsContextMenu] ? nil : menu;
+}
 
 -(void)viewDidHide
 {
   SendMessage((HWND)self, WM_SHOWWINDOW, FALSE, 0);
+#ifndef SWELL_NO_METAL
+  if (m_use_metal>0) swell_removeMetalDirty(self);
+#endif
 }
 -(void) viewDidUnhide
 {
   SendMessage((HWND)self, WM_SHOWWINDOW, TRUE, 0);
+#ifndef SWELL_NO_METAL
+  if (m_use_metal>0) 
+  {
+    SWELL_AutoReleaseHelper arparp;
+    [self swellDrawMetal:NULL];
+    swell_removeMetalDirty(self);
+  }
+#endif
 }
 
 - (void)SWELL_Timer:(id)sender
@@ -523,7 +670,6 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
     if (m_hashaddestroy==2 || msg == WM_DESTROY || msg == WM_CAPTURECHANGED) return 0;
   }
   
-  
   if (msg==WM_DESTROY) // only ever called once per window
   { 
     m_hashaddestroy=1; 
@@ -535,8 +681,13 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
     if ([[self window] contentView] == self && [[self window] respondsToSelector:@selector(swellDestroyAllOwnedWindows)])
       [(SWELL_ModelessWindow*)[self window] swellDestroyAllOwnedWindows];
 
+    if (m_wndproc) m_wndproc((HWND)self,WM_NCDESTROY,0,0);
     if (GetCapture()==(HWND)self) ReleaseCapture(); 
     SWELL_MessageQueue_Clear((HWND)self); 
+
+#ifndef SWELL_NO_METAL
+    if (m_use_metal>0) swell_removeMetalDirty(self);
+#endif
     
     if (m_menu) 
     {
@@ -565,6 +716,15 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
   return m_wndproc ? m_wndproc((HWND)self,msg,wParam,lParam) : 0;
 }
 
+- (BOOL) clipsToBounds
+{
+  return YES;
+}
+
+- (BOOL) isEnabled
+{
+  return m_enabled;
+}
 - (void) setEnabled:(BOOL)en
 { 
   m_enabled=en?1:0; 
@@ -580,6 +740,28 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
   if ([aTableView isKindOfClass:[SWELL_ListView class]])
   {
     SWELL_ListView *f = (SWELL_ListView *)aTableView;
+
+    const unsigned short tag = (unsigned short)[aTableView tag];
+    NMLVCUSTOMDRAW nmlv={
+      {
+        {(HWND)aTableView,(UINT_PTR)tag, NM_CUSTOMDRAW},
+        CDDS_ITEMPREPAINT,NULL, {0,0,0,0}, (DWORD)rowIndex, 0,0
+      },
+      (COLORREF)-1,
+      (COLORREF)-1,
+      f->m_cols ? f->m_cols->Find(aTableColumn) : 0
+    };
+    if (m_wndproc && !m_hashaddestroy) m_wndproc((HWND)self,WM_NOTIFY,tag,(LPARAM)&nmlv);
+    // todo clrTextBk too
+    if (nmlv.clrText != (COLORREF)-1)
+    {
+      if ([aCell respondsToSelector:@selector(setTextColor:)])
+      {
+        [aCell setTextColor:NSColorFromCol(nmlv.clrText)];
+      }
+      return;
+    }
+
     if (f->m_selColors&&[aTableView isRowSelected:rowIndex]) 
     {
       const NSInteger cnt = [f->m_selColors count];
@@ -624,34 +806,50 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
 {
   id sender=[notification object];
   int code=CBN_DROPDOWN;
-  if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_COMMAND,([(NSControl*)sender tag])|(code<<16),(LPARAM)sender);
+  if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_COMMAND,MAKELONG([(NSControl*)sender tag],code),(LPARAM)sender);
 }
 
 - (void)comboBoxSelectionDidChange:(NSNotification *)notification
 {
   id sender=[notification object];
   int code=CBN_SELCHANGE;
-  if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_COMMAND,([(NSControl*)sender tag])|(code<<16),(LPARAM)sender);
+  if (m_wndproc&&!m_hashaddestroy)
+  {
+    if ([sender isKindOfClass:[SWELL_ComboBox class]])
+    {
+      SWELL_ComboBox *p = (SWELL_ComboBox *)sender;
+      const int sel = (int)[p indexOfSelectedItem];
+      if (sel == p->m_ignore_selchg) return;
+      p->m_ignore_selchg = sel;
+    }
+    m_wndproc((HWND)self,WM_COMMAND,MAKELONG([(NSControl*)sender tag],code),(LPARAM)sender);
+  }
 }
 
 - (void)comboBoxWillDismiss:(NSNotification *)notification
 {
   id sender=[notification object];
   int code=CBN_CLOSEUP;
-  if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_COMMAND,([(NSControl*)sender tag])|(code<<16),(LPARAM)sender);
+  if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_COMMAND,MAKELONG([(NSControl*)sender tag],code),(LPARAM)sender);
 }
 
 - (void)textDidEndEditing:(NSNotification *)aNotification
 {
   id sender=[aNotification object];
-  int code=EN_CHANGE;
   if ([sender isKindOfClass:[NSComboBox class]]) return;
   if (m_wndproc&&!m_hashaddestroy)
   {
-    m_wndproc((HWND)self,WM_COMMAND,([(NSControl*)sender tag])|(code<<16),(LPARAM)sender);
-    code=EN_KILLFOCUS;
-    m_wndproc((HWND)self,WM_COMMAND,([(NSControl*)sender tag])|(code<<16),(LPARAM)sender);
+    int code=EN_KILLFOCUS;
+    m_wndproc((HWND)self,WM_COMMAND,MAKELONG([(NSControl*)sender tag],code),(LPARAM)sender);
   }
+}
+
+- (void)textDidChange:(NSNotification *)aNotification
+{
+  id sender=[aNotification object];
+  int code=EN_CHANGE;
+  if ([sender isKindOfClass:[NSComboBox class]]) return;
+  if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_COMMAND,MAKELONG([(NSControl*)sender tag],code),(LPARAM)sender);
 }
 
 - (void)controlTextDidChange:(NSNotification *)aNotification
@@ -659,14 +857,14 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
   id sender=[aNotification object];
   int code=EN_CHANGE;
   if ([sender isKindOfClass:[NSComboBox class]]) code=CBN_EDITCHANGE;
-  if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_COMMAND,([(NSControl*)sender tag])|(code<<16),(LPARAM)sender);
+  if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_COMMAND,MAKELONG([(NSControl*)sender tag],code),(LPARAM)sender);
 }
 
 - (void)controlTextDidEndEditing:(NSNotification *)aNotification
 {
   id sender=[aNotification object];
   int code=EN_KILLFOCUS;
-  if (m_wndproc && !m_hashaddestroy) m_wndproc((HWND)self,WM_COMMAND,([(NSControl*)sender tag])|(code<<16),(LPARAM)sender);
+  if (m_wndproc && !m_hashaddestroy) m_wndproc((HWND)self,WM_COMMAND,MAKELONG([(NSControl*)sender tag],code),(LPARAM)sender);
 }
 
 - (void)menuNeedsUpdate:(NSMenu *)menu
@@ -682,12 +880,27 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
       [sender respondsToSelector:@selector(getSwellNotificationMode)])
   {
     if ([(SWELL_ListView*)sender getSwellNotificationMode])
-      m_wndproc((HWND)self,WM_COMMAND,(LBN_DBLCLK<<16)|[(NSControl*)sender tag],(LPARAM)sender);
+      m_wndproc((HWND)self,WM_COMMAND,MAKELONG([(NSControl*)sender tag],LBN_DBLCLK),(LPARAM)sender);
     else
     {
-      SWELL_ListView* v = (SWELL_ListView*)sender;
-      NMLISTVIEW nmlv={{(HWND)sender,(UINT_PTR)[(NSControl*)sender tag], NM_DBLCLK}, (int) [v clickedRow], (int) [sender clickedColumn], };
-      SWELL_ListView_Row *row=v->m_items->Get(nmlv.iItem);
+      SWELL_ListView *lv = (SWELL_ListView*)sender;
+      NMLISTVIEW nmlv={{(HWND)sender,(UINT_PTR)[(NSControl*)sender tag], NM_DBLCLK}, (int) [lv clickedRow], (int) [sender clickedColumn], };
+
+      if (nmlv.iItem == -1)
+      {
+        // ignore doubleclicks in column headers
+        NSTableHeaderView *v = [sender headerView];
+        if (v)
+        {
+          NSPoint pt=[NSEvent mouseLocation];
+          NSWindow *w = [self window];
+          pt = [w convertScreenToBase:pt];
+          pt = [v convertPoint:pt fromView:nil];
+          if (NSPointInRect(pt,[v bounds])) return;
+        }
+      }
+
+      SWELL_ListView_Row *row=lv->m_items->Get(nmlv.iItem);
       if (row)
        nmlv.lParam = row->m_param;
       m_wndproc((HWND)self,WM_NOTIFY,[(NSControl*)sender tag],(LPARAM)&nmlv);
@@ -700,25 +913,42 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
   }
 }
 
+- (void)outlineViewItemWillExpand:(NSNotification*)notification
+{
+  SendTreeViewExpandNotification(self, notification, TVE_EXPAND);
+}
+- (void)outlineViewItemWillCollapse:(NSNotification*)notification
+{
+  SendTreeViewExpandNotification(self, notification, TVE_COLLAPSE);
+}
+
 - (void)outlineViewSelectionDidChange:(NSNotification *)notification
 {
   NSOutlineView *sender=[notification object];
   NMTREEVIEW nmhdr={{(HWND)sender,(UINT_PTR)[sender tag],TVN_SELCHANGED},0,};  // todo: better treeview notifications
+  HTREEITEM item = TreeView_GetSelection((HWND)sender);
+  nmhdr.itemNew.hItem = item;
+  nmhdr.itemNew.lParam = item ? item->m_param : 0;
   if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_NOTIFY,(int)[sender tag],(LPARAM)&nmhdr);
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)aNotification
 {
-  NSTableView *sender=[aNotification object];
+  extern int swell_ignore_listview_changes;
+  if (!swell_ignore_listview_changes)
+  {
+      swell_ignore_listview_changes++;
+      NSTableView *sender=[aNotification object];
       if ([sender respondsToSelector:@selector(getSwellNotificationMode)] && [(SWELL_ListView*)sender getSwellNotificationMode])
       {
-        if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_COMMAND,(int)[sender tag] | (LBN_SELCHANGE<<16),(LPARAM)sender);
+        if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_COMMAND,MAKELONG((int)[sender tag],LBN_SELCHANGE),(LPARAM)sender);
       }
       else
       {
-        NMLISTVIEW nmhdr={{(HWND)sender,(UINT_PTR)[sender tag],LVN_ITEMCHANGED},(int)[sender selectedRow],0};
+        NMLISTVIEW nmhdr={{(HWND)sender,(UINT_PTR)[sender tag],LVN_ITEMCHANGED},(int)[sender selectedRow],0,LVIS_SELECTED,0};
         if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_NOTIFY,(int)[sender tag],(LPARAM)&nmhdr);
-        
       }
+      swell_ignore_listview_changes--;
+  }
 }
 
 - (void)tableView:(NSTableView *)tableView didClickTableColumn:(NSTableColumn *)tableColumn
@@ -789,7 +1019,7 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
     else if ([sender isKindOfClass:[SWELL_Button class]])
     {
       int rf;
-      if ((rf=(int)[(SWELL_Button*)sender swellGetRadioFlags]))
+      if ((rf=(int)[(SWELL_Button*)sender swellGetRadioFlags]) & ~4096)
       {
         NSView *par=(NSView *)GetParent((HWND)sender);
         if (par && [par isKindOfClass:[NSWindow class]]) par=[(NSWindow *)par contentView];
@@ -833,16 +1063,15 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
     }
     else if ([sender isKindOfClass:[NSMenuItem class]])
     {
-//      [[sender menu] update];
-      // wish we could force the top level menu to update here, meh
+      m_wndproc((HWND)self,WM_COMMAND,[sender tag],0);
+      return;
     }
-    m_wndproc((HWND)self,WM_COMMAND,[sender tag]|(cw<<16),(LPARAM)sender);
+    m_wndproc((HWND)self,WM_COMMAND,MAKELONG([sender tag],cw),(LPARAM)sender);
   }
 
 }
 -(void) dealloc
 {
-
   int x;
   for (x=0;x<sizeof(m_access_cacheptrs)/sizeof(m_access_cacheptrs[0]);x ++)
   {
@@ -857,6 +1086,17 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
     [m_glctx release];
     m_glctx=0;
   }
+#ifndef SWELL_NO_METAL
+  if (m_use_metal == 2)
+  {
+    [m_metal_texture release];
+  }
+  m_metal_drawable=NULL;
+  m_metal_texture=NULL;
+  if (m_use_metal>0) swell_removeMetalDirty(self);
+#endif
+  SWELL_MessageQueue_Clear((HWND)self);
+
   [super dealloc];
 }
 
@@ -864,8 +1104,17 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
 -(void)setTag:(NSInteger)t { m_tag=t; }
 -(LONG_PTR)getSwellUserData { return m_userdata; }
 -(void)setSwellUserData:(LONG_PTR)val {   m_userdata=val; }
--(LPARAM)getSwellExtraData:(int)idx { idx/=sizeof(INT_PTR); if (idx>=0&&idx<sizeof(m_extradata)/sizeof(m_extradata[0])) return m_extradata[idx]; return 0; }
--(void)setSwellExtraData:(int)idx value:(LPARAM)val { idx/=sizeof(INT_PTR); if (idx>=0&&idx<sizeof(m_extradata)/sizeof(m_extradata[0])) m_extradata[idx] = val; }
+-(LPARAM)getSwellExtraData:(int)idx {
+  idx/=sizeof(INT_PTR);
+  if (WDL_NORMALLY(idx>=0&&idx<sizeof(m_extradata)/sizeof(m_extradata[0])))
+    return m_extradata[idx];
+  return 0;
+}
+-(void)setSwellExtraData:(int)idx value:(LPARAM)val {
+  idx/=sizeof(INT_PTR);
+  if (WDL_NORMALLY(idx>=0&&idx<sizeof(m_extradata)/sizeof(m_extradata[0])))
+    m_extradata[idx] = val;
+}
 -(void)setSwellWindowProc:(WNDPROC)val { m_wndproc=val; }
 -(WNDPROC)getSwellWindowProc { return m_wndproc; }
 -(void)setSwellDialogProc:(DLGPROC)val { m_dlgproc=val; }
@@ -878,17 +1127,11 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
     m_paintctx_used=1;
     ps->hdc = m_paintctx_hdc;
     ps->fErase=false;
-    ps->rcPaint.left = (int)m_paintctx_rect.origin.x;
-    ps->rcPaint.right = (int)ceil(m_paintctx_rect.origin.x+m_paintctx_rect.size.width);
-    ps->rcPaint.top = (int)m_paintctx_rect.origin.y;
-    ps->rcPaint.bottom  = (int)ceil(m_paintctx_rect.origin.y+m_paintctx_rect.size.height);
 
-    // should NC_CALCSIZE to convert, but this will be good enough to fix this small scrollbar overdraw bug
-    RECT r;
+    RECT r,r2;
+    NSRECT_TO_RECT(&r2,m_paintctx_rect);
     GetClientRect((HWND)self,&r);
-    if (ps->rcPaint.right > r.right) ps->rcPaint.right = r.right;
-    if (ps->rcPaint.bottom > r.bottom) ps->rcPaint.bottom = r.bottom;
-    
+    IntersectRect(&ps->rcPaint, &r2, &r);
   }
 }
 
@@ -977,14 +1220,34 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
   if (m_menu) SWELL_SetMenuDestination(m_menu,(HWND)self);
 }
 
+#ifndef SWELL_NO_METAL
+
+-(CALayer *)makeBackingLayer
+{
+  if (m_use_metal>0 && __class_CAMetalLayer)
+  {
+    CALayer *layer = [__class_CAMetalLayer layer];
+    if (layer) return layer;
+  }
+  return [super makeBackingLayer];
+}
+#endif
 
 - (id)initChild:(SWELL_DialogResourceIndex *)resstate Parent:(NSView *)parent dlgProc:(DLGPROC)dlgproc Param:(LPARAM)par
 {
   NSRect contentRect=NSMakeRect(0,0,resstate ? resstate->width : 300,resstate ? resstate->height : 200);
+  const int dlg_dpi = SWELL_osx_dialog_scaling(NULL);
+  if (resstate && (resstate->windowTypeFlags & SWELL_DLG_WS_DEFAULT_SCALING))
+  {
+    contentRect.size.width = floor(dlg_dpi * SWELL_DLGSCALE_FACTOR * contentRect.size.width + 0.5);
+    contentRect.size.height = floor(dlg_dpi  * SWELL_DLGSCALE_FACTOR * contentRect.size.height + 0.5);
+  }
   if (!(self = [super initWithFrame:contentRect])) return self;
 
+  m_classname=NULL;
   memset(m_access_cacheptrs,0,sizeof(m_access_cacheptrs));
   m_allow_nomiddleman=1;
+  m_dlg_dpi = dlg_dpi;
   m_isdirty=3;
   m_glctx=NULL;
   m_enabled=TRUE;
@@ -1004,6 +1267,20 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
   m_props=0;
   
   m_titlestr[0]=0;
+
+#ifndef SWELL_NO_METAL
+  m_use_metal=0;
+  m_metal_dc_dirty=0;
+  m_metal_retina=false;
+  m_metal_device=NULL;
+  m_metal_devicelist_updcnt=0;
+  m_metal_texture=NULL;
+  m_metal_drawable=NULL;
+  m_metal_in_needref_list=false;
+  m_metal_gravity=0;
+  memset(&m_metal_lastframe,0,sizeof(m_metal_lastframe));
+  memset(&m_metal_in_needref_rect,0,sizeof(m_metal_in_needref_rect));
+#endif
   
   m_wndproc=SwellDialogDefaultWindowProc;
   
@@ -1013,25 +1290,24 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
   
   [self setHidden:YES];
   
-  
-  if ([parent isKindOfClass:[NSSavePanel class]]||[parent isKindOfClass:[NSOpenPanel class]])
+  if ([parent isKindOfClass:[NSWindow class]])
   {
-    [(NSSavePanel *)parent setAccessoryView:self];
-    [self setHidden:NO];
-  }
-  else if ([parent isKindOfClass:[NSColorPanel class]])
-  {
-    [(NSColorPanel *)parent setAccessoryView:self];
-    [self setHidden:NO];
-  }  
-  else if ([parent isKindOfClass:[NSFontPanel class]])
-  {
-    [(NSFontPanel *)parent setAccessoryView:self];
-    [self setHidden:NO];
-  }    
-  else if ([parent isKindOfClass:[NSWindow class]])
-  {
-    [(NSWindow *)parent setContentView:self];
+    if ([parent isKindOfClass:[NSPanel class]] &&
+        [parent respondsToSelector:@selector(setAccessoryView:)])
+    {
+      [(NSOpenPanel *)parent setAccessoryView:self];
+      if ([parent isKindOfClass:[NSOpenPanel class]] ||
+          [[parent className] isEqualToString:@"NSLocalOpenPanel"])
+      {
+        if ([parent respondsToSelector:@selector(setAccessoryViewDisclosed:)])
+          [(NSOpenPanel *)parent setAccessoryViewDisclosed:YES];
+      }
+      [self setHidden:NO];
+    }
+    else
+    {
+      [(NSWindow *)parent setContentView:self];
+    }
   }
   else
   {
@@ -1116,11 +1392,27 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
   return m_isopaque;
 }
 
+#define SIZE_IN_LAYOUT_VERSION 0x1300 // macOS 0x1070 (10.7)+ should support this, but doesn't seem to be needed for macOS 12 at least. (confirmed needed on 26)
+#define SIZE_IN_LAYOUT() (SWELL_GetOSXVersion() >= SIZE_IN_LAYOUT_VERSION && [[self window] contentView] == self && ![self isHiddenOrHasHiddenAncestor])
+
+- (void)layout
+{
+  [super layout];
+  if (m_wndproc && !m_hashaddestroy && SIZE_IN_LAYOUT())
+  {
+    m_wndproc((HWND)self,WM_SIZE,0,0);
+  }
+}
+
 - (void)setFrame:(NSRect)frameRect 
 {
   [super setFrame:frameRect];
-  if (m_wndproc&&!m_hashaddestroy) m_wndproc((HWND)self,WM_SIZE,0,0); 
-  InvalidateRect(GetParent((HWND)self),NULL,FALSE);
+  if (m_wndproc && !m_hashaddestroy && !SIZE_IN_LAYOUT())
+  {
+    m_wndproc((HWND)self,WM_SIZE,0,0);
+  }
+  HWND par = GetParent((HWND)self);
+  if (par) InvalidateRect(par,NULL,FALSE);
 } 
 
 - (void)keyDown:(NSEvent *)theEvent
@@ -1250,6 +1542,246 @@ static int DelegateMouseMove(NSView *view, NSEvent *theEvent)
   
 }
 #endif
+
+-(BOOL) swellWantsMetal
+{
+#ifndef SWELL_NO_METAL
+  return m_use_metal > 0;
+#else
+  return NO;
+#endif
+}
+-(void) swellDrawMetal:(const RECT *)forRect
+{
+#ifndef SWELL_NO_METAL
+
+#define swell_metal_set_layer_gravity(layer, g) do { \
+  const int grav = (g); \
+  (layer).contentsGravity = (grav&1) ?  (grav&2) ? @"bottomRight" : @"topRight" : \
+    (grav&2) ? @"bottomLeft" : @"topLeft"; } while(0)
+
+  if (m_use_metal != 1 && m_use_metal != 2) return;
+  const bool direct_mode = m_use_metal == 1;
+
+  id<MTLDevice> device = m_metal_device;
+
+  static bool reg;
+  if (!reg)
+  {
+    reg = true;
+    id s = [[SWELL_MetalNotificationHandler alloc] init];
+    [[NSNotificationCenter defaultCenter] addObserver:s
+                                             selector:@selector(handleDisplayChanges:)
+                                                 name:NSWindowDidChangeScreenNotification
+                                               object:nil];
+
+    [[NSNotificationCenter defaultCenter] addObserver:s
+                                             selector:@selector(handleDisplayChanges:)
+                                                 name:NSApplicationDidChangeScreenParametersNotification
+                                               object:nil];
+  }
+
+  if (__CGDirectDisplayCopyCurrentMetalDevice && (!device || m_metal_devicelist_updcnt != s_metal_devicelist_updcnt))
+  {
+    m_metal_devicelist_updcnt = s_metal_devicelist_updcnt;
+    CGDirectDisplayID viewDisplayID = (CGDirectDisplayID) [self.window.screen.deviceDescription[@"NSScreenNumber"] unsignedIntegerValue];
+    device = __CGDirectDisplayCopyCurrentMetalDevice(viewDisplayID);
+    if (device == m_metal_device)
+      [device release];
+  }
+
+  if (!device) device=mtl_def_device();
+
+  CAMetalLayer *layer = (CAMetalLayer *)[self layer];
+
+  // this might happen if a caller calls SWELL_SetMetal too late after drawing has already occurred (and the backing layer was already created)
+  if (WDL_NOT_NORMALLY(![layer respondsToSelector:@selector(setFramebufferOnly:)])) return;
+
+  if (device != m_metal_device)
+  {
+    id<MTLDevice> olddev = (id<MTLDevice>)m_metal_device;
+    if (olddev) NSLog(@"swell-cocoa: switching metal devices from %p %@ to %p %@\n",olddev,olddev.name,device,device.name);
+    m_metal_device = device;
+    [layer setDevice:device];
+    swell_metal_set_layer_gravity(layer,m_metal_gravity ^ ([self isFlipped] ? 2 : 0));
+    layer.framebufferOnly = NO;
+    [layer setPixelFormat:MTLPixelFormatBGRA8Unorm];
+
+    if (!direct_mode) [m_metal_texture release];
+
+    m_metal_texture = NULL;
+    m_metal_drawable = NULL;
+  }
+
+  if (!device)
+  {
+    NSLog(@"swell-cocoa: no metal device\n");
+    return;
+  }
+
+  swell_metal_device_ctx *ctx = s_metal_devices.Get((INT_PTR)device);
+  if (!ctx)
+  {
+    NSLog(@"swell-cocoa: creating metal device context for %p %@\n",device,device.name);
+    ctx = new swell_metal_device_ctx;
+    s_metal_devices.Insert((INT_PTR)device, ctx);
+  }
+
+  RECT cr;
+  GetClientRect((HWND)self,&cr);
+  if (m_use_metal == 2 && forRect)
+  {
+    WinIntersectRect(&cr,&cr,forRect);
+  }
+
+  if (direct_mode)
+  {
+    m_metal_drawable = NULL;
+    m_metal_texture = NULL;
+  }
+  if (cr.right > cr.left && cr.bottom > cr.top)
+  {
+    // this might be good to enable for all metal windows? shrug
+    if (m_use_metal == 2)
+    {
+      NSRect frame = [self frame];
+      NSView *cv = [[self window] contentView];
+      if (cv != self) frame = [self convertRect:frame toView:cv];
+
+      const int last_grav = m_metal_gravity;
+      if (frame.size.width != m_metal_lastframe.size.width)
+      {
+        if (frame.origin.x != m_metal_lastframe.origin.x) m_metal_gravity|=1;
+        else m_metal_gravity&=~1;
+      }
+      if (frame.size.height != m_metal_lastframe.size.height)
+      {
+        if (frame.origin.y != m_metal_lastframe.origin.y) m_metal_gravity|=2;
+        else m_metal_gravity&=~2;
+      }
+      m_metal_lastframe = frame;
+      if (last_grav != m_metal_gravity)
+        swell_metal_set_layer_gravity(layer,m_metal_gravity ^ ([self isFlipped] ? 2 : 0));
+    }
+
+    HDC hdc = SWELL_CreateMetalDC(self);
+
+    NSRect rect;
+    rect.origin.x = cr.left;
+    rect.origin.y = cr.top;
+    rect.size.width = cr.right-cr.left;
+    rect.size.height = cr.bottom-cr.top;
+
+    m_metal_dc_dirty=0;
+    DrawSwellViewRectImpl(self,rect,hdc,true);
+
+    SWELL_DeleteGfxContext(hdc);
+  }
+  m_metal_dc_dirty=0;
+
+  if (direct_mode)
+  {
+    if (m_metal_drawable)
+      [m_metal_drawable present];
+    m_metal_drawable = NULL;
+    m_metal_texture = NULL;
+    return;
+  }
+
+#ifdef _DEBUG
+  if (forRect && !IsWindowVisible((HWND)self))
+    NSLog(@"swell-metal: drawing to hidden window %@, fix caller\n",self);
+#endif
+
+  id<MTLTexture> tex = (id<MTLTexture>) m_metal_texture;
+  if (!tex) return; // this can happen if GetDC()/ReleaseDC() are called before the first WM_PAINT
+
+  NSRect bounds = [self bounds];
+  if (bounds.size.width < 1 || bounds.size.height < 1)
+  {
+    NSLog(@"swell-cocoa: metal with empty bounds\n");
+    return;
+  }
+
+  if (m_metal_retina)
+  {
+    bounds.size.width *= 2;
+    bounds.size.height *= 2;
+  }
+
+  LIMIT_METAL_BOUNDS_SIZE(bounds.size)
+
+  CGSize oldsc = layer.drawableSize;
+  if (oldsc.width != bounds.size.width || oldsc.height != bounds.size.height)
+  {
+    CGSize ns;
+    ns.width = bounds.size.width;
+    ns.height = bounds.size.height;
+    layer.drawableSize = ns;
+    layer.contentsScale = m_metal_retina ? 2.0 : 1.0;
+  }
+  else if (layer.contentsScale != (m_metal_retina ? 2.0 : 1.0))
+    layer.contentsScale = m_metal_retina ? 2.0 : 1.0;
+  id<CAMetalDrawable> drawable = [layer nextDrawable];
+  if (!drawable)
+  {
+    NSLog(@"swell-cocoa: metal surface got nul drawable\n");
+    return;
+  }
+
+
+  if (!ctx->m_commandQueue)
+    ctx->m_commandQueue = [device newCommandQueue];
+
+  if (!ctx->m_commandBuffer)
+  {
+    ctx->m_commandBuffer = [ctx->m_commandQueue commandBuffer];
+    [ctx->m_commandBuffer retain];
+  }
+
+  id<MTLCommandBuffer> cb = [ctx->m_commandQueue commandBuffer];
+  if (WDL_NOT_NORMALLY(cb == NULL))
+    cb = ctx->m_commandBuffer; // backup, run commands in the presentation buffer
+
+  id<MTLBlitCommandEncoder> encoder = [cb blitCommandEncoder];
+  if (WDL_NOT_NORMALLY(encoder == NULL))
+  {
+    NSLog(@"swell-cocoa: metal blitCommandEncoder failure\n");
+  }
+
+  const int texw = [(id<MTLTexture>) m_metal_texture width];
+  const int texh = [(id<MTLTexture>) m_metal_texture height];
+  if (texw < bounds.size.width)
+  {
+#ifdef _DEBUG
+    NSLog(@"swell-cocoa: texture width mismatch %d vs %.0f\n",texw,bounds.size.width);
+#endif
+    bounds.size.width = texw;
+  }
+  if (texh < bounds.size.height)
+  {
+#ifdef _DEBUG
+    NSLog(@"swell-cocoa: texture height mismatch %d vs %.0f\n",texh,bounds.size.height);
+#endif
+    bounds.size.height = texh;
+  }
+  [encoder copyFromTexture:m_metal_texture
+    sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+      sourceSize:MTLSizeMake(bounds.size.width,bounds.size.height,1.0)
+      toTexture:drawable.texture
+      destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+
+  [encoder endEncoding];
+
+  if (cb != ctx->m_commandBuffer)
+    [cb commit];
+
+  [ctx->m_commandBuffer presentDrawable:drawable];
+
+  if (!s_mtl_in_update)
+    ctx->present();
+#endif
+}
 
 -(void) drawRect:(NSRect)rect
 {
@@ -1444,34 +1976,58 @@ static void MakeGestureInfo(NSEvent* evt, GESTUREINFO* gi, HWND hwnd, int type)
   NSArray* SWELL_DoDragDrop(NSURL*);
   return SWELL_DoDragDrop(dropdestination); 
 }
-
+- (BOOL)ignoreModifierKeysWhileDragging
+{
+  return GetProp((HWND)self,"SWELL_IgnoreModifierKeysWhileDragging") != NULL ? YES : NO;
+}
 
 - (BOOL)becomeFirstResponder 
 {
-  if (m_enabled <= 0 || ![super becomeFirstResponder]) return NO;
+  int en = m_enabled;
+  if (en < 0)
+  {
+    if ([[self window] contentView]==self) en = 1; // accept focus if we're enabled-without-focus and the contentview
+  }
+  if (en <= 0 || ![super becomeFirstResponder]) return NO;
+  SendMessage((HWND)self, WM_SETFOCUS, 0, 0);
   SendMessage((HWND)self, WM_MOUSEACTIVATE, 0, 0);
   return YES;
 }
 
-/*
 - (BOOL)resignFirstResponder
 {
-  HWND foc=GetFocus();
-  if (![super resignFirstResponder]) return NO;
-  [self onSwellMessage:WM_ACTIVATE p1:WA_INACTIVE p2:(LPARAM)foc];
-  return YES;
+  SendMessage((HWND)self, WM_KILLFOCUS, 0, 0);
+  return [super resignFirstResponder];
 }
-*/
 
 - (BOOL)acceptsFirstResponder 
 {
+  if (m_enabled < 0)
+  {
+    // accept focus if we're enabled-without-focus and the contentview
+    if ([[self window] contentView]==self) return YES;
+  }
   return m_enabled > 0?YES:NO;
 }
 
 -(void)swellSetExtendedStyle:(LONG)st
 {
-  if (st&WS_EX_ACCEPTFILES) m_supports_ddrop=true;
-  else m_supports_ddrop=false;
+  if (st&WS_EX_ACCEPTFILES) 
+  {
+    if (!m_supports_ddrop)
+    {
+      [self registerForDraggedTypes:[NSArray arrayWithObjects:NSFilenamesPboardType, NSFilesPromisePboardType, nil]];
+      m_supports_ddrop=true;
+    }
+  }
+  else 
+  {
+    if (m_supports_ddrop)
+    {
+      [self unregisterDraggedTypes];
+      m_supports_ddrop=false;
+    }
+  }
 }
 -(LONG)swellGetExtendedStyle
 {
@@ -1489,8 +2045,8 @@ static void MakeGestureInfo(NSEvent* evt, GESTUREINFO* gi, HWND hwnd, int type)
     HANDLE h = (HANDLE)[self swellExtendedDragOp:sender retGlob:YES];
     if (h)
     {
-      NSPoint p=[[self window] convertBaseToScreen:[sender draggingLocation]];
-      POINT pt={(int)(p.x+0.5),(int)(p.y+0.5)};
+      POINT pt;
+      NSPOINT_TO_POINT(&pt,[[self window] convertBaseToScreen:[sender draggingLocation]]);
       SWELL_DDrop_onDragEnter(h,pt);
       GlobalFree(h);
     }
@@ -1508,8 +2064,8 @@ static void MakeGestureInfo(NSEvent* evt, GESTUREINFO* gi, HWND hwnd, int type)
 
   if (SWELL_DDrop_onDragOver)
   {
-    NSPoint p=[[self window] convertBaseToScreen:[sender draggingLocation]];
-    POINT pt={(int)(p.x+0.5),(int)(p.y+0.5)};
+    POINT pt;
+    NSPOINT_TO_POINT(&pt,[[self window] convertBaseToScreen:[sender draggingLocation]]);
     SWELL_DDrop_onDragOver(pt);
   }
   
@@ -1526,8 +2082,6 @@ static void MakeGestureInfo(NSEvent* evt, GESTUREINFO* gi, HWND hwnd, int type)
   if (!m_supports_ddrop) return 0;
   
   NSPasteboard *pboard;
-  NSDragOperation sourceDragMask;
-  sourceDragMask = [sender draggingSourceOperationMask];
   pboard = [sender draggingPasteboard];
  
   enum { PB_FILEREF=1, PB_FILEPROMISE };
@@ -1604,8 +2158,7 @@ static void MakeGestureInfo(NSEvent* evt, GESTUREINFO* gi, HWND hwnd, int type)
   HANDLE gobj=GlobalAlloc(0,sz+1);
   DROPFILES *df=(DROPFILES*)gobj;
   df->pFiles=sizeof(DROPFILES);
-  df->pt.x = (int)(tpt.x+0.5);
-  df->pt.y = (int)(tpt.y+0.5);
+  NSPOINT_TO_POINT(&df->pt, tpt);
   df->fNC = FALSE;
   df->fWide = FALSE;
   char *pout = (char *)(df+1);
@@ -1630,8 +2183,10 @@ static void MakeGestureInfo(NSEvent* evt, GESTUREINFO* gi, HWND hwnd, int type)
   
   if (!retG)
   {
-    [self onSwellMessage:WM_DROPFILES p1:(WPARAM)gobj p2:0];
-    GlobalFree(gobj);
+    // need to return immediately if the WM_DROPFILES handler runs modal UI
+    const bool need_timer = s_dropfile_list.GetSize()==0;
+    s_dropfile_list.Add(new swell_dropfiles_rec(self,gobj));
+    if (need_timer) SetTimer(NULL,0,1,swell_dropfiles_timer);
   }
   
   return gobj;
@@ -1768,10 +2323,10 @@ static void MakeGestureInfo(NSEvent* evt, GESTUREINFO* gi, HWND hwnd, int type)
   return [super accessibilityIsIgnored];
 }
 
-
-
-
-
+- (const char *)getSwellClass
+{
+  return m_classname;
+}
 
 @end
 
@@ -1781,6 +2336,33 @@ static void MakeGestureInfo(NSEvent* evt, GESTUREINFO* gi, HWND hwnd, int type)
 
 static HWND last_key_window;
 
+static HMENU swell_getEffectiveMenuForWindow(NSView *cv, NSWindow *window, bool isModal) // cv and window must be non-NULL
+{
+  for (;;)
+  {
+    if ([cv respondsToSelector:@selector(swellGetMenu)]) 
+    {
+      HMENU menu = [(SWELL_hwndChild*)cv swellGetMenu];
+      if (menu) return menu;
+    }
+
+    if (isModal) return NULL;
+
+    if (![window respondsToSelector:@selector(swellGetOwner)]) return NULL;
+
+    id own = [(SWELL_ModelessWindow*)window swellGetOwner];
+    if (!own || own == cv || own == window) return NULL;
+
+    if ([own isKindOfClass:[NSWindow class]]) window = (NSWindow *)own;
+    else if ([own isKindOfClass:[NSView class]]) window = [(NSView *)own window];
+    else return NULL;
+
+    if (!window) return NULL;
+
+    cv = [window contentView];
+    if (!cv) return NULL;
+  }
+}
 
 #define SWELLDIALOGCOMMONIMPLEMENTS_WND(ISMODAL) \
 -(BOOL)acceptsFirstResponder { return m_enabled?YES:NO; } \
@@ -1788,16 +2370,20 @@ static HWND last_key_window;
 - (void)setFrame:(NSRect)frameRect display:(BOOL)displayFlag \
 { \
   [super setFrame:frameRect display:displayFlag]; \
-  if((int)frameRect.size.width != (int)lastFrameSize.width || (int)frameRect.size.height != (int)lastFrameSize.height) { \
+  bool z = !![self isZoomed]; \
+  if((int)frameRect.size.width != (int)lastFrameSize.width || \
+     (int)frameRect.size.height != (int)lastFrameSize.height || \
+      z != m_lastZoom) { \
     SWELL_hwndChild *hc = (SWELL_hwndChild*)[self contentView]; \
-    sendSwellMessage(hc,WM_SIZE,0,0); \
+    sendSwellMessage(hc,WM_SIZE,z!=m_lastZoom ? z ? SIZE_MAXIMIZED : SIZE_RESTORED : 0,0); \
+    m_lastZoom=z; \
     if ([hc isOpaque]) InvalidateRect((HWND)hc,NULL,FALSE); \
     lastFrameSize=frameRect.size; \
    } \
 } \
 - (void)windowDidMove:(NSNotification *)aNotification { \
     NSRect f=[self frame]; \
-    sendSwellMessage([self contentView], WM_MOVE,0, MAKELPARAM((int)f.origin.x,(int)f.origin.y)); \
+    sendSwellMessage([self contentView], WM_MOVE,0, MAKELPARAM((int)floor(f.origin.x+0.5),(int)floor(f.origin.y+0.5))); \
 } \
 - (BOOL)accessibilityIsIgnored \
 { \
@@ -1851,7 +2437,7 @@ static HWND last_key_window;
   if (foc && [foc respondsToSelector:@selector(swellHasBeenDestroyed)] && [(SWELL_hwndChild*)foc swellHasBeenDestroyed]) foc=NULL; \
   NSView *cv = [self contentView];  \
   if (!cv || ![cv respondsToSelector:@selector(swellHasBeenDestroyed)] || ![(SWELL_hwndChild*)cv swellHasBeenDestroyed])  { \
-    if ([cv respondsToSelector:@selector(swellGetMenu)]) menu = [(SWELL_hwndChild*)cv swellGetMenu]; \
+    menu = swell_getEffectiveMenuForWindow(cv,self,ISMODAL); \
     if (!menu) menu=ISMODAL && g_swell_defaultmenumodal ? g_swell_defaultmenumodal : g_swell_defaultmenu; \
     if (menu && menu != (HMENU)[NSApp mainMenu] && !g_swell_terminating) [NSApp setMainMenu:(NSMenu *)menu]; \
     sendSwellMessage(cv,WM_ACTIVATE,WA_ACTIVE,(LPARAM)foc); \
@@ -1944,7 +2530,8 @@ static HWND last_key_window;
 #define INIT_COMMON_VARS \
   m_enabled=TRUE; \
   m_owner=0; \
-  m_ownedwnds=0; 
+  m_ownedwnds=0; \
+  m_lastZoom=false; \
 
 
 #if 0
@@ -1969,15 +2556,34 @@ static void GetInitialWndPos(HWND owner, int h, int* x, int* y)
   *y = r.bottom-h-100;
 }
 
+NSView **g_swell_mac_foreign_key_event_sink;
+
 
 @implementation SWELL_ModelessWindow : NSWindow
 
 SWELLDIALOGCOMMONIMPLEMENTS_WND(0)
 
+-(id)_setFrame:(NSRect)r fromAdjustmentToScreen:(NSScreen *)scr anchorIfNeeded:(void *)anch animate:(int)anim
+{
+  if (m_disableMonitorAutosize)
+    return nil;
+
+  SEL sel = @selector(_setFrame:fromAdjustmentToScreen:anchorIfNeeded:animate:);
+  if (WDL_NOT_NORMALLY(![super respondsToSelector:sel])) return nil;
+
+  id (*send_msg)(struct objc_super *, SEL, NSRect, NSScreen*, void*, int) = (id (*)(struct objc_super *, SEL, NSRect, NSScreen*, void*, int)) &objc_msgSendSuper;
+  struct objc_super sup = {
+    self,
+    [self superclass]
+  };
+  return send_msg(&sup, sel, r, scr, anch, anim);
+}
+
 
 - (id)initModelessForChild:(HWND)child owner:(HWND)owner styleMask:(unsigned int)smask
 {
   INIT_COMMON_VARS
+  m_disableMonitorAutosize = false;
   m_wantInitialKeyWindowOnShow=0;
   m_wantraiseamt=0;
   lastFrameSize.width=lastFrameSize.height=0.0f;
@@ -1994,6 +2600,8 @@ SWELLDIALOGCOMMONIMPLEMENTS_WND(0)
   [self setAcceptsMouseMovedEvents:YES];
   [self setContentView:(NSView *)child];
   [self useOptimizedDrawing:YES];
+  if (SWELL_GetOSXVersion()>=0x10c0) [self setValue:[NSNumber numberWithInt:2] forKey:@"tabbingMode"];
+
   updateWindowCollection(self);
     
   if (owner && [(id)owner respondsToSelector:@selector(swellAddOwnedWindow:)])
@@ -2009,6 +2617,7 @@ SWELLDIALOGCOMMONIMPLEMENTS_WND(0)
     }
   }
     
+  [self setAutorecalculatesKeyViewLoop:YES];
   [self display];
   return self;
 }
@@ -2016,6 +2625,7 @@ SWELLDIALOGCOMMONIMPLEMENTS_WND(0)
 - (id)initModeless:(SWELL_DialogResourceIndex *)resstate Parent:(HWND)parent dlgProc:(DLGPROC)dlgproc Param:(LPARAM)par outputHwnd:(HWND *)hwndOut forceStyles:(unsigned int)smask
 {
   INIT_COMMON_VARS
+  m_disableMonitorAutosize = false;
   m_wantInitialKeyWindowOnShow=0;
   m_wantraiseamt=0;
 
@@ -2023,6 +2633,11 @@ SWELLDIALOGCOMMONIMPLEMENTS_WND(0)
   
   int w = (resstate ? resstate->width : 10);
   int h = (resstate ? resstate->height : 10);
+  if (resstate && (resstate->windowTypeFlags & SWELL_DLG_WS_DEFAULT_SCALING))
+  {
+    w = (int)(SWELL_osx_dialog_scaling(NULL) * SWELL_DLGSCALE_FACTOR * w + 0.5);
+    h = (int)(SWELL_osx_dialog_scaling(NULL) * SWELL_DLGSCALE_FACTOR * h + 0.5);
+  }
   
   int wx, wy;
   GetInitialWndPos(parent, h, &wx, &wy);  
@@ -2041,6 +2656,8 @@ SWELLDIALOGCOMMONIMPLEMENTS_WND(0)
   [self setAcceptsMouseMovedEvents:YES];
   [self useOptimizedDrawing:YES];
   [self setDelegate:(id)self];
+  if (SWELL_GetOSXVersion()>=0x10c0) [self setValue:[NSNumber numberWithInt:2] forKey:@"tabbingMode"];
+
   updateWindowCollection(self);
   
   if (resstate&&resstate->title) SetWindowText((HWND)self, resstate->title);
@@ -2067,6 +2684,7 @@ SWELLDIALOGCOMMONIMPLEMENTS_WND(0)
  
   [ch release];
 
+  [self setAutorecalculatesKeyViewLoop:YES];
   [self display];
   [self release]; // matching retain above
   
@@ -2099,6 +2717,24 @@ SWELLDIALOGCOMMONIMPLEMENTS_WND(0)
 }
 #endif
 
+-(void)keyDown:(NSEvent *)event
+{
+  if (g_swell_mac_foreign_key_event_sink && [event window] != self)
+  {
+    *g_swell_mac_foreign_key_event_sink = [self contentView];
+  }
+  else
+  {
+    [super keyDown:event];
+  }
+}
+
+-(void)toggleFullScreen:(id)sender
+{
+  if (!SendMessage((HWND)[self contentView],WM_SWELL_EXTENDED,(WPARAM)"toggleFullScreen",(LPARAM)sender))
+    [super toggleFullScreen:sender];
+}
+
 @end
 
 
@@ -2117,6 +2753,12 @@ SWELLDIALOGCOMMONIMPLEMENTS_WND(1)
   INIT_COMMON_VARS
   
   NSRect contentRect=NSMakeRect(0,0,resstate->width,resstate->height);
+  if (resstate->windowTypeFlags & SWELL_DLG_WS_DEFAULT_SCALING)
+  {
+    contentRect.size.width = floor(SWELL_osx_dialog_scaling(NULL) * SWELL_DLGSCALE_FACTOR * contentRect.size.width + 0.5);
+    contentRect.size.height = floor(SWELL_osx_dialog_scaling(NULL) * SWELL_DLGSCALE_FACTOR * contentRect.size.height + 0.5);
+  }
+
   unsigned int sf=(NSTitledWindowMask|NSClosableWindowMask|((resstate->windowTypeFlags&SWELL_DLG_WS_RESIZABLE)? NSResizableWindowMask : 0));
   if (!(self = [super initWithContentRect:contentRect styleMask:sf backing:NSBackingStoreBuffered defer:NO])) return self;
 
@@ -2146,6 +2788,7 @@ SWELLDIALOGCOMMONIMPLEMENTS_WND(1)
 //  DOWINDOWMINMAXSIZES(ch)
   [ch release];
 
+  [self setAutorecalculatesKeyViewLoop:YES];
   [self setHidesOnDeactivate:NO];
   [self display];
   
@@ -2171,7 +2814,7 @@ SWELLDIALOGCOMMONIMPLEMENTS_WND(1)
 
 void EndDialog(HWND wnd, int ret)
 {   
-  if (!wnd) return;
+  if (WDL_NOT_NORMALLY(!wnd)) return;
   
   NSWindow *nswnd=NULL;
   NSView *nsview = NULL;
@@ -2200,7 +2843,7 @@ void EndDialog(HWND wnd, int ret)
       [NSApp stopModal];
     }
     
-    [NSApp abortModal]; // always call this, otherwise if running in runModalForWindow: it can often require another even tto come through before things continue
+    [NSApp abortModal]; // always call this, otherwise if running in runModalForWindow: it can often require another even tto come through before things continue
     
     [nswnd close];
   }
@@ -2211,15 +2854,24 @@ int SWELL_DialogBox(SWELL_DialogResourceIndex *reshead, const char *resid, HWND 
 {
   SWELL_DialogResourceIndex *p=resById(reshead,resid);
   if (!p||(p->windowTypeFlags&SWELL_DLG_WS_CHILD)) return -1;
+
+  NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+
   SWELL_ModalDialog *box = [[SWELL_ModalDialog alloc] initDialogBox:p Parent:parent dlgProc:dlgproc Param:param];      
      
-  if (!box) return -1;
+  if (!box)
+  {
+    [pool release];
+    return -1;
+  }
   
   if ([box swellHasModalRetVal]) // detect EndDialog() in WM_INITDIALOG
   {
     int ret=[box swellGetModalRetVal];
     sendSwellMessage([box contentView],WM_DESTROY,0,0);
+    [box close];
     [box release];
+    [pool release];
     return ret;
   }
     
@@ -2240,6 +2892,7 @@ int SWELL_DialogBox(SWELL_DialogResourceIndex *reshead, const char *resid, HWND 
   }
   int ret=[box swellGetModalRetVal];
   [box release];
+  [pool release];
   return ret;
 }
 
@@ -2268,13 +2921,25 @@ HWND SWELL_CreateDialog(SWELL_DialogResourceIndex *reshead, const char *resid, H
   if (!p&&resid) return 0;
   
   NSView *parview=NULL;
-  if (parent && ([(id)parent isKindOfClass:[NSView class]] || 
-                 [(id)parent isKindOfClass:[NSSavePanel class]] || 
-                 [(id)parent isKindOfClass:[NSOpenPanel class]] ||
-                 [(id)parent isKindOfClass:[NSColorPanel class]] || 
-                 [(id)parent isKindOfClass:[NSFontPanel class]]
-                 )) parview=(NSView *)parent;
-  else if (parent && [(id)parent isKindOfClass:[NSWindow class]])  parview=(NSView *)[(id)parent contentView];
+  if (parent)
+  {
+    if ([(id)parent isKindOfClass:[NSView class]])
+    {
+      parview = (NSView *)parent;
+    }
+    else if ([(id)parent isKindOfClass:[NSWindow class]])
+    {
+      if ([(id)parent isKindOfClass:[NSPanel class]] &&
+          [(id)parent respondsToSelector:@selector(setAccessoryView:)])
+      {
+        parview=(NSView *)parent;
+      }
+      else
+      {
+        parview=(NSView *)[(NSWindow *)parent contentView];
+      }
+    }
+  }
   
   if ((!p || (p->windowTypeFlags&SWELL_DLG_WS_CHILD)) && parview && (p || !forceNonChild))
   {
@@ -2824,7 +3489,7 @@ HWND SWELL_GetAudioUnitCocoaView(HWND parent, AudioUnit aunit, AudioUnitCocoaVie
 }
 
 
-HWND SWELL_CreateCarbonWindowView(HWND viewpar, void **wref, RECT* r, bool wantcomp)  // window is created with a root control
+HWND SWELL_CreateCarbonWindowView(HWND viewpar, void **wref, const RECT* r, bool wantcomp)  // window is created with a root control
 {
   RECT wndr = *r;
   ClientToScreen(viewpar, (POINT*)&wndr);
@@ -2839,7 +3504,7 @@ HWND SWELL_CreateCarbonWindowView(HWND viewpar, void **wref, RECT* r, bool wantc
 void* SWELL_GetWindowFromCarbonWindowView(HWND cwv)
 {
   SWELL_hwndCarbonHost* w = (SWELL_hwndCarbonHost*)cwv;
-  if (w) return [w->m_cwnd windowRef];
+  if (WDL_NORMALLY(w)) return [w->m_cwnd windowRef];
   return 0;
 }
 
@@ -2847,7 +3512,7 @@ void SWELL_AddCarbonPaneToView(HWND cwv, void* pane)  // not currently used
 {
 #ifndef __LP64__
   SWELL_hwndCarbonHost* w = (SWELL_hwndCarbonHost*)cwv;
-  if (w)
+  if (WDL_NORMALLY(w))
   {
     WindowRef wndref = (WindowRef)[w->m_cwnd windowRef];
     if (wndref)
@@ -2870,50 +3535,11 @@ void SWELL_AddCarbonPaneToView(HWND cwv, void* pane)  // not currently used
 void SWELL_SetWindowFlip(HWND hwnd, bool flip)
 {
   SWELL_hwndChild * hc = (SWELL_hwndChild*)hwnd;
-  if (hc && [hc isKindOfClass:[SWELL_hwndChild class]])
+  if (WDL_NORMALLY(hc && [hc isKindOfClass:[SWELL_hwndChild class]]))
   {
     hc->m_flip = flip;
   }
 }
-
-
-@interface NSButton (TextColor)
-
-- (NSColor *)textColor;
-- (void)setTextColor:(NSColor *)textColor;
-
-@end
-
-@implementation NSButton (TextColor)
-
-- (NSColor *)textColor
-{
-  NSAttributedString *attrTitle = [self attributedTitle];
-  NSUInteger len = [attrTitle length];
-  NSRange range = NSMakeRange(0, wdl_min(len, 1)); // take color from first char
-  NSDictionary *attrs = [attrTitle fontAttributesInRange:range];
-  NSColor *textColor = [NSColor controlTextColor];
-  if (attrs) {
-    textColor = [attrs objectForKey:NSForegroundColorAttributeName];
-  }
-  return textColor;
-}
-
-- (void)setTextColor:(NSColor *)textColor
-{
-  NSMutableAttributedString *attrTitle = [[NSMutableAttributedString alloc] 
-                                          initWithAttributedString:[self attributedTitle]];
-  NSUInteger len = [attrTitle length];
-  NSRange range = NSMakeRange(0, len);
-  [attrTitle addAttribute:NSForegroundColorAttributeName 
-                    value:textColor 
-                    range:range];
-  [attrTitle fixAttributesInRange:range];
-  [self setAttributedTitle:attrTitle];
-  [attrTitle release];
-}
-
-@end
 
 
 static char* s_dragdropsrcfn = 0;
@@ -2981,7 +3607,9 @@ void SWELL_InitiateDragDropOfFileList(HWND hwnd, RECT *srcrect, const char **src
     }
     // default image?
   }
-  [(NSView *)hwnd dragImage:img at:NSMakePoint(srcrect->left,srcrect->top) offset:NSMakeSize(0,0) event:[NSApp currentEvent] pasteboard:pb source:(id)hwnd slideBack:YES];
+  NSEvent *evt = [NSApp currentEvent];
+  if (evt)
+    [(NSView *)hwnd dragImage:img at:NSMakePoint(srcrect->left,srcrect->top) offset:NSMakeSize(0,0) event:evt pasteboard:pb source:(id)hwnd slideBack:YES];
   
   [ar release];
 }
@@ -3037,7 +3665,7 @@ NSArray* SWELL_DoDragDrop(NSURL* droplocation)
         
         int digits=0;
         int i;
-        for (i=0; i < 3 && len > i+1 && isdigit(p[len-i-1]); ++i) ++digits;
+        for (i=0; i < 3 && len > i+1 && isdigit_safe(p[len-i-1]); ++i) ++digits;
         if (len > digits+1 && (p[len-digits-1] == ' ' || p[len-digits-1] == '-' || p[len-digits-1] == '_'))         
         {
           incr=atoi(p+len-digits);
@@ -3092,7 +3720,7 @@ void SWELL_FinishDragDrop()
 bool SWELL_SetGLContextToView(HWND h)
 {
   if (!h) [NSOpenGLContext clearCurrentContext];
-  else if ([(id)h isKindOfClass:[SWELL_hwndChild class]])
+  else if (WDL_NORMALLY([(id)h isKindOfClass:[SWELL_hwndChild class]]))
   {
     SWELL_hwndChild *hc = (SWELL_hwndChild*)h;
     if (hc->m_glctx)
@@ -3104,15 +3732,17 @@ bool SWELL_SetGLContextToView(HWND h)
   return false;
 }
 
-void SWELL_SetViewGL(HWND h, bool wantGL)
+void SWELL_SetViewGL(HWND h, char wantGL)
 {
-  if (h && [(id)h isKindOfClass:[SWELL_hwndChild class]])
+  if (WDL_NORMALLY(h && [(id)h isKindOfClass:[SWELL_hwndChild class]]))
   {
     SWELL_hwndChild *hc = (SWELL_hwndChild*)h;
-    if (wantGL != !!hc->m_glctx)
+    if (!!wantGL != !!hc->m_glctx)
     {
       if (wantGL) 
       {
+        if (wantGL == 2 && SWELL_GetOSXVersion()>=0x1070) [(NSView *)h setWantsBestResolutionOpenGLSurface:YES];
+
         NSOpenGLPixelFormatAttribute atr[] = { 
             (NSOpenGLPixelFormatAttribute)96/*NSOpenGLPFAAllowOfflineRenderers*/, // allows use of NSSupportsAutomaticGraphicsSwitching and no gpu-forcing
             (NSOpenGLPixelFormatAttribute)0
@@ -3137,9 +3767,9 @@ void SWELL_SetViewGL(HWND h, bool wantGL)
 
 bool SWELL_GetViewGL(HWND h)
 {
-  return h && [(id)h isKindOfClass:[SWELL_hwndChild class]] && ((SWELL_hwndChild*)h)->m_glctx;
+  return WDL_NORMALLY(h && [(id)h isKindOfClass:[SWELL_hwndChild class]]) && ((SWELL_hwndChild*)h)->m_glctx;
 }
-void DrawSwellViewRectImpl(SWELL_hwndChild *view, NSRect rect, HDC hdc)
+void DrawSwellViewRectImpl(SWELL_hwndChild *view, NSRect rect, HDC hdc, bool isMetal)
 {
   if (view->m_hashaddestroy) 
   {
@@ -3158,7 +3788,7 @@ void DrawSwellViewRectImpl(SWELL_hwndChild *view, NSRect rect, HDC hdc)
   }
   view->m_paintctx_rect=rect;
   view->m_paintctx_used=false;
-  DoPaintStuff(view->m_wndproc,(HWND)view,view->m_paintctx_hdc,&view->m_paintctx_rect);
+  DoPaintStuff(view->m_wndproc,(HWND)view,view->m_paintctx_hdc,&view->m_paintctx_rect,isMetal);
   
   if (view->m_paintctx_hdc)
   {
@@ -3322,7 +3952,8 @@ void swellRenderOptimizely(int passflags, SWELL_hwndChild *view, HDC hdc, BOOL d
                 NSRect ff = NSIntersectionRect(fr,rlist[ri]);
                 if (ff.size.width>0 && ff.size.height>0)
                 {
-                  RECT r={(int)ff.origin.x,(int)ff.origin.y,(int)(ff.origin.x+ff.size.width),(int)(ff.origin.y+ff.size.height)};                    
+                  RECT r;
+                  NSRECT_TO_RECT(&r,ff);
                   r.left+=draw_xlate_x;
                   r.right+=draw_xlate_x;
                   r.top+=draw_xlate_y;
@@ -3343,5 +3974,593 @@ void swellRenderOptimizely(int passflags, SWELL_hwndChild *view, HDC hdc, BOOL d
   if (passflags&2)
      view->m_isdirty=0;
 }
+
+#ifndef SWELL_NO_METAL
+
+
+static void metalUpdateProc(HWND hwnd, UINT uMsg, UINT_PTR idEvent, DWORD dwTime)
+{
+  swell_updateAllMetalDirty();
+}
+
+static bool mtl_init()
+{
+  static int state;
+  if (!state)
+  {
+    state=-1;
+
+    if (SWELL_GetOSXVersion() < 0x10b0) return false;
+
+    dlopen("/System/Library/Frameworks/QuartzCore.framework/Versions/Current/QuartzCore",RTLD_LAZY);
+    void *lib = dlopen("/System/Library/Frameworks/Metal.framework/Versions/Current/Metal",RTLD_LAZY);
+    void *cgf = dlopen("/System/Library/Frameworks/CoreGraphics.framework/Versions/Current/CoreGraphics",RTLD_LAZY);
+    if (!lib || !cgf) return false;
+    NSArray *(*__MTLCopyAllDevices)(void);
+    *(void **)&__MTLCopyAllDevices = dlsym(lib,"MTLCopyAllDevices");
+    *(void **)&__MTLCreateSystemDefaultDevice = dlsym(lib,"MTLCreateSystemDefaultDevice");
+    *(void **)&__CGDirectDisplayCopyCurrentMetalDevice = dlsym(cgf,"CGDirectDisplayCopyCurrentMetalDevice");
+
+    if (__MTLCreateSystemDefaultDevice &&
+        __MTLCopyAllDevices &&
+        (__class_CAMetalLayer = objc_getClass("CAMetalLayer")) &&
+        (__class_MTLTextureDescriptor = objc_getClass("MTLTextureDescriptor"))
+        )
+    {
+      NSArray *ar = __MTLCopyAllDevices();
+      NSUInteger cnt = [ar count];
+      [ar release];
+      if (cnt>0)
+      {
+        state=1;
+        SetTimer(NULL,0,1,metalUpdateProc);
+      }
+    }
+  }
+
+  return state>0;
+}
+
+bool swell_get_default_metal_devicename(char *buf, int bufsz)
+{
+  if (!mtl_init()) return false;
+  id<MTLDevice> dev = mtl_def_device();
+  if (!dev) return false;
+  buf[0]=0;
+  SWELL_CFStringToCString(dev.name,buf,bufsz);
+  return buf[0]!=0;
+}
+
+
+#ifndef __ppc__
+static void SWELL_fastDoubleUpImage(unsigned int *op, const unsigned int *ip, int w, int h, int sw, int newspan)
+{
+  int y = h;
+  while (y-->0)
+  {
+    const unsigned int *rd = ip;
+    unsigned int *wr = op;
+    int remaining = w;
+
+#if 0 // def __AVX__
+    // this isn't really any faster than SSE anyway
+    if (remaining >= 8)
+    {
+      if (!((INT_PTR)rd & 31))
+      {
+        int x = remaining/8;
+        while (x-->0)
+        {
+          const __m256 m =  _mm256_load_ps((const float *)rd);
+          rd+=8;
+
+          const __m256 p1 = _mm256_permutevar_ps(_mm256_permute2f128_ps(m,m,0),_mm256_set_epi32(3,3,2,2,1,1,0,0));
+          const __m256 p2 = _mm256_permutevar_ps(_mm256_permute2f128_ps(m,m,1|(1<<4)),_mm256_set_epi32(3,3,2,2,1,1,0,0));
+
+          unsigned int *wr2 = wr+newspan;
+          _mm256_store_ps((float*)wr,p1);
+          _mm256_store_ps((float*)wr2,p1);
+
+          _mm256_store_ps((float*)wr + 8,p2);
+          _mm256_store_ps((float*)wr2 + 8,p2);
+
+          wr += 16;
+        }
+        remaining &= 7;
+
+      }
+    }
+#endif
+
+#ifdef __SSE__
+    if (remaining >= 4)
+    {
+      // with SSE is about 2x faster than without
+      if (((INT_PTR)rd & 7))
+      {
+        // input isn't 8 byte aligned, must use unaligned reads
+        int x = remaining/4;
+        while (x-->0)
+        {
+          __m128 m =  _mm_loadu_ps((const float *)rd);
+          __m128 p1 = _mm_shuffle_ps(m,m,_MM_SHUFFLE(1,1,0,0));
+          __m128 p2 = _mm_shuffle_ps(m,m,_MM_SHUFFLE(3,3,2,2));
+
+          unsigned int *wr2 = wr+newspan;
+          rd+=4;
+
+          _mm_store_ps((float*)wr,p1);
+          _mm_store_ps((float*)wr2,p1);
+
+          _mm_store_ps((float*)wr + 4,p2);
+          _mm_store_ps((float*)wr2 + 4,p2);
+
+          wr += 8;
+        }
+      }
+      else
+      {
+        // if rd is 8 byte aligned, we can do SSE without unaligned reads
+
+        // but if it is not 16 byte aligned, we need to preprocess a pair of pixels
+        // (advancing rd by 8 bytes, and wr by 16)
+
+        if ((INT_PTR)rd & 15)
+        {
+          unsigned int *nwr = wr+newspan;
+          wr[0] = wr[1] = nwr[0] = nwr[1] = rd[0];
+          wr[2] = wr[3] = nwr[2] = nwr[3] = rd[1];
+          wr+=4;
+          rd+=2;
+          remaining-=2;
+        }
+
+        int x = remaining/4;
+        while (x-->0)
+        {
+          __m128 m =  _mm_load_ps((const float *)rd);
+          __m128 p1 = _mm_shuffle_ps(m,m,_MM_SHUFFLE(1,1,0,0));
+          __m128 p2 = _mm_shuffle_ps(m,m,_MM_SHUFFLE(3,3,2,2));
+
+          unsigned int *wr2 = wr+newspan;
+          rd+=4;
+
+          _mm_store_ps((float*)wr,p1);
+          _mm_store_ps((float*)wr2,p1);
+
+          _mm_store_ps((float*)wr + 4,p2);
+          _mm_store_ps((float*)wr2 + 4,p2);
+
+          wr += 8;
+        }
+      }
+      remaining &= 3;
+    }
+#endif //__SSE__
+
+    int x = remaining/2;
+    while (x-->0)
+    {
+      unsigned int *nwr = wr+newspan;
+      wr[0] = wr[1] = nwr[0] = nwr[1] = rd[0];
+      wr[2] = wr[3] = nwr[2] = nwr[3] = rd[1];
+      rd+=2;
+      wr+=4;
+    }
+    if (remaining&1)
+    {
+      wr[0] = wr[1] = wr[newspan] = wr[newspan+1] = *rd;
+    }
+    ip += sw;
+    op += newspan*2;
+  }
+}
+#endif
+
+static bool SWELL_Metal_ReadTex(SWELL_hwndChild *wnd, unsigned int *destbuf, int x, int y, int w, int h, int span)
+{
+  id<MTLTexture> tex = (id<MTLTexture>) wnd->m_metal_texture;
+  const int texw = (int)tex.width, texh = (int)tex.height;
+  if (WDL_NOT_NORMALLY(x<0) ||
+      WDL_NOT_NORMALLY(y<0) ||
+      WDL_NOT_NORMALLY(x+w > texw) ||
+      WDL_NOT_NORMALLY(y+h > texh) ||
+      WDL_NOT_NORMALLY(span<w) ||
+      WDL_NOT_NORMALLY(w<1) ||
+      WDL_NOT_NORMALLY(h<1)
+    ) return false;
+
+  MTLRegion region = { { (NSUInteger)x, (NSUInteger)y, 0 }, {(NSUInteger)w,(NSUInteger)h, 1} };
+  [tex getBytes:destbuf bytesPerRow:span*4 fromRegion:region mipmapLevel:0];
+  return true;
+}
+static void srcalphablend_line(unsigned int *dest, const unsigned int *src, int l)
+{
+  while (l--)
+  {
+    unsigned int v = *src++;
+    unsigned int alpha = (v>>24);
+    if (alpha)
+    {
+      if (alpha<255)
+      {
+        const unsigned int dp = *dest;
+        const unsigned int ra=256-alpha;
+        *dest++ = (((dp&0xff) * ra + (v&0xff)*alpha) >> 8) +
+                  ((((dp&0xff00) * ra + (v&0xff00)*alpha) >> 8) & 0xff00) +
+                  ((((dp&0xff0000) * ra + (v&0xff0000)*alpha) >> 8) & 0xff0000);
+      }
+      else
+        *dest++ = v;
+    }
+    else
+      dest++;
+  }
+}
+
+static void SWELL_Metal_WriteTex(SWELL_hwndChild *wnd, const unsigned int *srcbuf, int x, int y, int w, int h, int span, bool retina_hint)
+{
+  id<MTLTexture> tex = (id<MTLTexture>) wnd->m_metal_texture;
+  int texw = 0, texh = 0;
+  if (tex)
+  {
+    texw = (int)tex.width;
+    texh = (int)tex.height;
+  }
+  if (!wnd->m_metal_dc_dirty)
+  {
+    NSRect bounds = [wnd bounds];
+    if (bounds.size.width < 1 || bounds.size.height < 1) return;
+
+    wnd->m_metal_retina = retina_hint;
+    if (retina_hint)
+    {
+      bounds.size.width *= 2.0;
+      bounds.size.height *= 2.0;
+    }
+
+    LIMIT_METAL_BOUNDS_SIZE(bounds.size)
+
+    if (wnd->m_use_metal == 1) // direct
+    {
+      CAMetalLayer *layer = (CAMetalLayer *)[wnd layer];
+      if (layer)
+      {
+        CGSize oldsc = layer.drawableSize;
+        if (oldsc.width != bounds.size.width || oldsc.height != bounds.size.height)
+        {
+          CGSize ns;
+          ns.width = bounds.size.width;
+          ns.height = bounds.size.height;
+          layer.drawableSize = ns;
+          layer.contentsScale = retina_hint ? 2.0 : 1.0;
+        }
+        else if (layer.contentsScale != (retina_hint ? 2.0 : 1.0))
+          layer.contentsScale = retina_hint ? 2.0 : 1.0;
+        tex = [(wnd->m_metal_drawable = [layer nextDrawable]) texture];
+        if (WDL_NOT_NORMALLY(!tex))
+        {
+          NSLog(@"swell-cocoa: error creating metal texture for direct mode\n");
+        }
+        wnd->m_metal_texture = tex;
+      }
+    }
+    else
+    {
+      const int want_w = ((int)bounds.size.width + 3) & ~3, want_h = ((int)bounds.size.height  + 3)&~3;
+      //
+      if (!tex || texw < want_w || texh < want_h || texw > want_w * 2 || texh > want_h * 2)
+      {
+        [wnd->m_metal_texture release];
+        MTLTextureDescriptor *textureDescriptor = [[__class_MTLTextureDescriptor alloc] init];
+        textureDescriptor.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        textureDescriptor.width = want_w;
+        textureDescriptor.height = want_h;
+        tex = [wnd->m_metal_device newTextureWithDescriptor:textureDescriptor];
+        wnd->m_metal_texture = tex;
+        if (WDL_NOT_NORMALLY(!tex))
+        {
+          NSLog(@"swell-cocoa: error creating metal texture for full mode\n");
+        }
+
+        [textureDescriptor release];
+      }
+    }
+    if (tex)
+    {
+      texw = (int)tex.width;
+      texh = (int)tex.height;
+    }
+  }
+  wnd->m_metal_dc_dirty=1;
+
+  if (!tex) return;
+
+  if (x<0) { w += x; srcbuf -= x; x=0; }
+  if (y<0) { h += y; srcbuf -= y*span; y=0; }
+  if (x+w > texw) w = texw-x;
+  if (y+h > texh) h = texh-y;
+
+  if (w<1 || h<1) return;
+
+  MTLRegion region = { { (NSUInteger)x, (NSUInteger)y, 0 }, {(NSUInteger)w,(NSUInteger)h, 1} };
+  [tex replaceRegion:region mipmapLevel:0 withBytes:srcbuf bytesPerRow:span*4];
+}
+
+static WDL_TypedBuf<unsigned int> s_metal_tmp;
+void SWELL_Metal_Blit(void *_tex, const unsigned int *srcbuf, int x, int y, int w, int h, int span, bool retina_hint, bool use_alpha)
+{
+  if (!_tex) return;
+  SWELL_hwndChild *wnd = (SWELL_hwndChild *)_tex;
+  if (wnd->m_metal_dc_dirty)
+  {
+    if (retina_hint)
+    {
+      // source is retina
+      if (!wnd->m_metal_retina)
+      {
+        if (wnd->m_use_metal > 1)
+        {
+          NSLog(@"swell-cocoa: PERFORMANCE WARNING: metal non-retina drawing followed by retina drawing, calling code should be fixed.\n");
+          if (WDL_NORMALLY(wnd->m_metal_texture))
+          {
+            id<MTLTexture> tex = (id<MTLTexture>) wnd->m_metal_texture;
+            const int texw = (int)tex.width, texh = (int)tex.height;
+            const int oldspan = (texw+3)&~3, newspan = (texw*2+3)&~3;
+            unsigned int *dblframe = s_metal_tmp.ResizeOK(oldspan*texh + newspan*texh*2,false);
+            if (WDL_NOT_NORMALLY(!dblframe)) return;
+            unsigned int *frame = dblframe + newspan*texh*2;
+            if (SWELL_Metal_ReadTex(wnd,frame,0,0,texw,texh,oldspan))
+              SWELL_fastDoubleUpImage(dblframe,frame,texw,texh,oldspan,newspan);
+            else
+              memset(dblframe,0,newspan*sizeof(int)*texh*2);
+
+            if (x<0) { w += x; srcbuf -= x; x=0; }
+            if (y<0) { h += y; srcbuf -= y*span; y=0; }
+            if (x+w > texw*2) w=texw*2-x;
+            if (y+h > texh*2) h=texh*2-y;
+
+            // blit our image into the full image
+            if (w>0 && h>0)
+            {
+              unsigned int *wr = dblframe + x + y*newspan;
+              const unsigned int *rd = srcbuf;
+              for (int i = 0; i < h; i ++)
+              {
+                if (use_alpha)
+                  srcalphablend_line(wr, rd, w);
+                else
+                  memcpy(wr, rd, w*sizeof(int));
+                wr += newspan;
+                rd += span;
+              }
+            }
+
+            // draw full image back
+            x=y=0;
+            w = texw*2;
+            h = texh*2;
+            span = newspan;
+            srcbuf = dblframe;
+            wnd->m_metal_dc_dirty = false;
+            use_alpha = false;
+          }
+        }
+        else
+        {
+          NSLog(@"swell-cocoa: DRAWING UNSUPPORTED: metal direct-mode non-retina drawing followed by retina drawing, will cause incorrect display.\n");
+        }
+      }
+    }
+    else
+    {
+      // source is not retina
+      if (wnd->m_metal_retina)
+      {
+        // upsample to retina
+        const int newspan = (w*2+3)&~3;
+        unsigned int *p = s_metal_tmp.ResizeOK(newspan*h*2 + 32/4,false);
+        if (WDL_NOT_NORMALLY(!p)) return;
+        const UINT_PTR align = (UINT_PTR)p & 31;
+        if (align) p += 32-align;
+        SWELL_fastDoubleUpImage(p,srcbuf,w,h,span,newspan);
+        srcbuf = p;
+        w*=2;
+        h*=2;
+        x*=2;
+        y*=2;
+        span = newspan;
+        retina_hint = true;
+      }
+    }
+
+    if (use_alpha && wnd->m_metal_texture)
+    {
+      id<MTLTexture> tex = (id<MTLTexture>) wnd->m_metal_texture;
+      const int texw = (int)tex.width, texh = (int)tex.height;
+      if (x<0) { w += x; srcbuf -= x; x=0; }
+      if (y<0) { h += y; srcbuf -= y*span; y=0; }
+      if (x+w > texw) w=texw-x;
+      if (y+h > texh) h=texh-y;
+      if (w<0 || h<0) return;
+
+      const int lspan = (w+3)&~3;
+      static WDL_TypedBuf<unsigned int> s_metal_tmp2; // if we are in one of the corner case modes (e.g. upsampled to retina), use this
+      unsigned int *p;
+      if (srcbuf >= s_metal_tmp.Get() && srcbuf < s_metal_tmp.Get()+s_metal_tmp.GetSize()) p=s_metal_tmp2.ResizeOK(lspan*h,false);
+      else p=s_metal_tmp.ResizeOK(lspan*h,false);
+
+      if (WDL_NORMALLY(p) && SWELL_Metal_ReadTex(wnd,p,x,y,w,h,lspan))
+      {
+        unsigned int *wr = p;
+        const unsigned int *rd = srcbuf;
+        for (int i = 0; i < h; i ++)
+        {
+          srcalphablend_line(wr, rd, w);
+          wr += lspan;
+          rd += span;
+        }
+        srcbuf = p;
+        span = lspan;
+      }
+    }
+  }
+  SWELL_Metal_WriteTex(wnd, srcbuf, x, y, w, h, span, retina_hint);
+}
+
+void SWELL_Metal_FillRect(void *_tex, int x, int y, int w, int h, int colori)
+{
+  if (!_tex || w<1 || h<1) return;
+
+  SWELL_hwndChild *wnd = (SWELL_hwndChild *)_tex;
+  const bool retina_hint = wnd->m_metal_dc_dirty && wnd->m_metal_retina;
+  if (retina_hint)
+  {
+    x*=2; y*=2; w*=2; h*=2;
+  }
+
+  const int npix = w*h;
+  if (WDL_NOT_NORMALLY(npix < 0)) return; // overflow
+
+  const unsigned int color = (unsigned int)colori;
+  unsigned int tmp[4096], *buf=tmp;
+  if (((unsigned int)npix*sizeof(int)) > sizeof(tmp))
+  {
+    buf = s_metal_tmp.ResizeOK(npix);
+    if (WDL_NOT_NORMALLY(!buf)) return;
+  }
+  for (int i = 0; i < npix; i++) buf[i] = color;
+  SWELL_Metal_WriteTex(wnd,buf,x,y,w,h,w, retina_hint);
+}
+
+WDL_PtrList<SWELL_hwndChild> s_mtl_dirty_list;
+
+#endif
+
+int SWELL_EnableMetal(HWND hwnd, int mode)
+{
+#ifndef SWELL_NO_METAL
+  if (WDL_NOT_NORMALLY(!hwnd || ![(id)hwnd isKindOfClass:[SWELL_hwndChild class]])) return 0;
+
+  SWELL_hwndChild *ch = (SWELL_hwndChild *)hwnd;
+  if (g_swell_nomiddleman_cocoa_override==0 && !ch->m_use_metal)
+  {
+    if (mode < 0)
+    {
+      ch->m_use_metal = mode;
+      [ch setWantsLayer:YES];
+      if (mode == -1 && SWELL_GetOSXVersion() >= 0x1080)
+        [[ch layer] setDrawsAsynchronously:YES];
+    }
+    else if (mode>0 && mtl_init())
+    {
+      ch->m_use_metal = mode>1 ? 2 : mode;
+      [ch setWantsLayer:YES];
+      InvalidateRect(hwnd,NULL,FALSE);
+    }
+  }
+  return ch->m_use_metal;
+#else
+  return 0;
+#endif
+}
+
+
+void swell_updateAllMetalDirty(HWND hForce) // run from a timer, or called by UpdateWindow()
+{
+#ifndef SWELL_NO_METAL
+  if (s_mtl_in_update || !s_mtl_dirty_list.GetSize()) return;
+  SWELL_AutoReleaseHelper arparp;
+
+  s_mtl_in_update = true;
+
+  NSWindow *lw = NULL;
+  bool lw_occluded = false;
+
+  int x = s_mtl_dirty_list.GetSize();
+  while (--x>=0)
+  {
+    SWELL_hwndChild *slf = s_mtl_dirty_list.Get(x);
+    if (!slf) break; // deleted out from under us?!
+
+    NSWindow *w = [slf window];
+    if (lw != w)
+    {
+      // this might only be needed on macOS12+ and/or M1 (could not duplicate on high sierra)
+      lw = w;
+      NSUInteger (*send_msg)(id, SEL) = (NSUInteger (*)(id, SEL))objc_msgSend;
+      lw_occluded = w && !(send_msg(w, @selector(occlusionState))&2);
+    }
+    if (lw_occluded)
+    {
+      if ((HWND)slf != hForce) continue;
+    }
+
+    const RECT tr = slf->m_metal_in_needref_rect;
+    s_mtl_dirty_list.Delete(x);
+    slf->m_metal_in_needref_list=false;
+    memset(&slf->m_metal_in_needref_rect,0,sizeof(slf->m_metal_in_needref_rect));
+
+    [slf swellDrawMetal:&tr];
+  }
+
+  for (int i = 0; ; i ++)
+  {
+    swell_metal_device_ctx *c = s_metal_devices.Enumerate(i);
+    if (!c) break;
+    c->present();
+  }
+
+  s_mtl_in_update = false;
+#endif
+}
+
+
+#ifndef SWELL_NO_METAL
+
+void swell_addMetalDirty(SWELL_hwndChild *slf, const RECT *r, bool isReleaseDC)
+{
+  if (!slf) return;
+  #ifdef _DEBUG
+  if (!IsWindowVisible((HWND)slf))
+    NSLog(@"swell-metal: addMetalDirty %@, fix caller\n",slf);
+  #endif
+
+  if (isReleaseDC)
+  {
+    // just tag it dirty
+  }
+  else if (!r) 
+  {
+    slf->m_metal_in_needref_rect.left = slf->m_metal_in_needref_rect.top = 0;
+    slf->m_metal_in_needref_rect.right = slf->m_metal_in_needref_rect.bottom = (1<<28);
+  }
+  else 
+  {
+    if (r->right <= r->left || r->bottom <= r->top) return; // no rect
+
+    WinUnionRect(&slf->m_metal_in_needref_rect,&slf->m_metal_in_needref_rect,r);
+  }
+  if (!slf->m_metal_in_needref_list)
+  {
+    slf->m_metal_in_needref_list=true;
+
+    WDL_ASSERT(s_mtl_dirty_list.Find(slf)<0);
+    s_mtl_dirty_list.Add(slf);
+  }
+}
+
+void swell_removeMetalDirty(SWELL_hwndChild *slf)
+{
+  WDL_ASSERT(!slf || (slf->m_metal_in_needref_list == (s_mtl_dirty_list.Find(slf)>=0)));
+  if (slf && slf->m_metal_in_needref_list)
+  {
+    slf->m_metal_in_needref_list=false;
+    memset(&slf->m_metal_in_needref_rect,0,sizeof(slf->m_metal_in_needref_rect));
+    s_mtl_dirty_list.DeletePtr(slf);
+  }
+}
+
+#endif
 
 #endif

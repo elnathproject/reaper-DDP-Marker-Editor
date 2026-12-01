@@ -52,7 +52,11 @@ class WDL_String
     void DeleteSub(int position, int len);
     void Insert(const char *str, int position, int maxlen=0);
     void Insert(const WDL_String *str, int position, int maxlen=0);
+    #ifdef WDL_STRING_FASTSUB_DEFINED
+    bool SetLen(int length, bool resizeDown=false, char fillchar=' '); // returns true on success
+    #else
     bool SetLen(int length, bool resizeDown=false); // returns true on success
+    #endif
     void Ellipsize(int minlen, int maxlen);
     const char *get_filepart() const; // returns whole string if no dir chars
     const char *get_fileext() const; // returns ".ext" or end of string "" if no extension
@@ -66,6 +70,11 @@ class WDL_String
   #endif
 
     const char *Get() const { return m_hb.GetSize()?(char*)m_hb.Get():""; }
+    const char *GetAtOffs(int offs) const {
+      const int l = GetLength();
+      if (WDL_NOT_NORMALLY(offs < 0 || offs > l)) return Get()+l;
+      return Get()+offs;
+    }
 
   #ifdef WDL_STRING_FASTSUB_DEFINED
     int GetLength() const { int a = m_hb.GetSize(); return a>0?a-1:0; }
@@ -90,14 +99,16 @@ class WDL_String
     int GetLength() const { return m_hb.GetSize()?(int)strlen((const char*)m_hb.Get()):0; }
   #endif
 
-    explicit WDL_String(int hbgran) : m_hb(hbgran WDL_HEAPBUF_TRACEPARM("WDL_String(4)")) { }
-    explicit WDL_String(const char *initial=NULL, int initial_len=0) : m_hb(128 WDL_HEAPBUF_TRACEPARM("WDL_String"))
+    explicit WDL_String(int hbgran) : m_hb(hbgran) { }
+    explicit WDL_String(const char *initial=NULL, int initial_len=0) : m_hb(128)
     {
       if (initial) Set(initial,initial_len);
     }
-    WDL_String(const WDL_String &s) : m_hb(128 WDL_HEAPBUF_TRACEPARM("WDL_String(2)")) { Set(&s); }
-    WDL_String(const WDL_String *s) : m_hb(128 WDL_HEAPBUF_TRACEPARM("WDL_String(3)")) { if (s && s != this) Set(s); }
+    WDL_String(const WDL_String &s) : m_hb(128) { Set(&s); }
+    WDL_String(const WDL_String *s) : m_hb(128) { if (s && s != this) Set(s); }
     ~WDL_String() { }
+
+    void SwapContentsWith(WDL_String *b) { m_hb.SwapContentsWith(&b->m_hb); }
 #endif // ! WDL_STRING_IMPL_ONLY
 
 #ifndef WDL_STRING_INTF_ONLY
@@ -199,7 +210,11 @@ class WDL_String
       #endif
     }
 
-    bool WDL_STRING_FUNCPREFIX SetLen(int length, bool resizeDown WDL_STRING_DEFPARM(false))
+    bool WDL_STRING_FUNCPREFIX SetLen(int length, bool resizeDown WDL_STRING_DEFPARM(false)
+      #ifdef WDL_STRING_FASTSUB_DEFINED
+        , char fillchar WDL_STRING_DEFPARM(' ')
+      #endif
+        )
     {                       
       #ifdef WDL_STRING_FASTSUB_DEFINED
       int osz = m_hb.GetSize()-1;
@@ -211,7 +226,7 @@ class WDL_String
       {
         #ifdef WDL_STRING_FASTSUB_DEFINED
           const int fill = length-osz;
-          if (fill > 0) memset(b+osz,' ',fill);
+          if (fill > 0) memset(b+osz,fillchar,fill);
         #endif
         b[length]=0;
         return true;
@@ -360,7 +375,7 @@ class WDL_String
         #ifdef WDL_STRING_FREE_ON_CLEAR
           m_hb.Resize(0,true);
         #else
-          char *p = (char *)m_hb.Resize(1,false);
+          char *p = (char *)m_hb.ResizeOK(1,false);
           if (p) *p=0;
         #endif
       }
@@ -368,10 +383,11 @@ class WDL_String
       {
         const int oldsz = m_hb.GetSize();
         const int newsz=offs+len+trailkeep+1;
-        if (newsz-oldsz > 0)
+        const int growamt = newsz-oldsz;
+        if (growamt > 0)
         {
           const char *oldb = (const char *)m_hb.Get();
-          const char *newb = (const char *)m_hb.Resize(newsz,false); // resize up if necessary
+          const char *newb = (const char *)m_hb.ResizeOK(newsz,false); // resize up if necessary
 
           // in case str overlaps with input, keep it valid
           if (str && newb != oldb && str >= oldb && str < oldb+oldsz) str = newb + (str - oldb);
@@ -385,7 +401,7 @@ class WDL_String
           newbuf[newsz-1]=0;
 
           // resize down if necessary
-          if (newsz < oldsz) m_hb.Resize(newsz,false);
+          if (growamt < 0) m_hb.Resize(newsz,false);
         }
       }
     }

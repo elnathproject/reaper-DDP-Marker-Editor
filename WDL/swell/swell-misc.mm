@@ -22,8 +22,12 @@
 
 //#import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
+#include <IOKit/graphics/IOGraphicsLib.h>
+#include <sys/poll.h>
 #include "swell.h"
+#define SWELL_IMPLEMENT_GETOSXVERSION
 #include "swell-internal.h"
+#include "../wdlutf8.h"
 
 #include "../mutex.h"
 
@@ -89,6 +93,16 @@ void *SWELL_CStringToCFString(const char *str)
   
   ret=(void *)CFStringCreateWithCString(NULL,str,kCFStringEncodingUTF8);
   if (ret) return ret;
+
+  char tmp[2048];
+  char *fixedstr = WDL_utf8_cleanup_bad_codepoints(str,tmp,sizeof(tmp),0);
+  if (fixedstr)
+  {
+    ret=(void *)CFStringCreateWithCString(NULL,fixedstr,kCFStringEncodingUTF8);
+    if (fixedstr != tmp) free(fixedstr);
+    if (ret) return ret;
+  }
+
   ret=(void*)CFStringCreateWithCString(NULL,str,kCFStringEncodingASCII);
   return ret;
 }
@@ -114,18 +128,22 @@ void SWELL_MakeProcessFront(HANDLE h)
 void SWELL_ReleaseNSTask(void *p)
 {
   NSTask *a =(NSTask*)p;
-  [a release];
+  if (a)
+  {
+    if (![a isRunning]) [a waitUntilExit]; // workaround for the system keeping a reference held on macOS 12+ at least
+    [a release];
+  }
 }
 DWORD SWELL_WaitForNSTask(void *p, DWORD msTO)
 {
   NSTask *a =(NSTask*)p;
-  DWORD t = msTO ? GetTickCount()+msTO : 0;
+  const DWORD t = GetTickCount();
   do 
   {
     if (![a isRunning]) return WAIT_OBJECT_0;
-    if (t) Sleep(1);
+    if (msTO) Sleep(1);
   }
-  while (GetTickCount()<t);
+  while (msTO && (GetTickCount()-t) < msTO);
 
   return [a isRunning] ? WAIT_TIMEOUT : WAIT_OBJECT_0;
 }
@@ -164,7 +182,6 @@ HANDLE SWELL_CreateProcessIO(const char *exe, int nparams, const char **params, 
   @catch (id ex) {
   }
 
-  if (tsk) [tsk retain];
   [ex release];
   [ar release];
   if (!tsk) return NULL;
@@ -217,6 +234,12 @@ int SWELL_ReadWriteProcessIO(HANDLE hand, int w/*stdin,stdout,stderr*/, char *bu
   if (!hdr || hdr->hdr.type != INTERNAL_OBJECT_NSTASK || !hdr->task) return 0;
   NSTask *tsk = (NSTask*)hdr->task;
   NSPipe *pipe = NULL;
+  bool async_mode = false;
+  if (w & (1<<24))
+  {
+    async_mode = true;
+    w &= ~ (1<<24);
+  }
   switch (w)
   {
     case 0: pipe = [tsk standardInput]; break;
@@ -244,6 +267,17 @@ int SWELL_ReadWriteProcessIO(HANDLE hand, int w/*stdin,stdout,stderr*/, char *bu
   }
   else 
   {
+    if (async_mode)
+    {
+      int handle = [fh fileDescriptor];
+      if (handle >= 0)
+      {
+        struct pollfd pl = { handle, POLLIN };
+        if (poll(&pl,1,0)<1) return 0;
+
+        return (int)read(handle,buf,bufsz);
+      }
+    }
     NSData *d = NULL;
     @try
     {
@@ -336,8 +370,10 @@ typedef struct TimerInfoRec
 } TimerInfoRec;
 static TimerInfoRec *m_timer_list;
 static WDL_Mutex m_timermutex;
+#ifndef SWELL_NO_POSTMESSAGE
 static pthread_t m_pmq_mainthread;
 static void SWELL_pmq_settimer(HWND h, UINT_PTR timerid, UINT rate, TIMERPROC tProc);
+#endif
 
 UINT_PTR SetTimer(HWND hwnd, UINT_PTR timerid, UINT rate, TIMERPROC tProc)
 {
@@ -345,11 +381,13 @@ UINT_PTR SetTimer(HWND hwnd, UINT_PTR timerid, UINT rate, TIMERPROC tProc)
   
   if (hwnd && !timerid) return 0;
   
+#ifndef SWELL_NO_POSTMESSAGE
   if (timerid != ~(UINT_PTR)0 && m_pmq_mainthread && pthread_self()!=m_pmq_mainthread)
   {   
     SWELL_pmq_settimer(hwnd,timerid,(rate==(UINT)-1)?((UINT)-2):rate,tProc);
     return timerid;
   }
+#endif
   
   
   if (hwnd && ![(id)hwnd respondsToSelector:@selector(SWELL_Timer:)])
@@ -433,11 +471,13 @@ BOOL KillTimer(HWND hwnd, UINT_PTR timerid)
   if (!hwnd && !timerid) return FALSE;
   
   WDL_MutexLock lock(&m_timermutex);
+#ifndef SWELL_NO_POSTMESSAGE
   if (timerid != ~(UINT_PTR)0 && m_pmq_mainthread && pthread_self()!=m_pmq_mainthread)
   {
     SWELL_pmq_settimer(hwnd,timerid,~(UINT)0,NULL);
     return TRUE;
   }
+#endif
   BOOL rv=FALSE;
   
   // don't allow removing all global timers
@@ -474,25 +514,9 @@ BOOL KillTimer(HWND hwnd, UINT_PTR timerid)
 }
 
 
+#ifndef SWELL_NO_POSTMESSAGE
 
 ///////// PostMessage emulation
-
-BOOL PostMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
-{
-  id del=[NSApp delegate];
-  if (del && [del respondsToSelector:@selector(swellPostMessage:msg:wp:lp:)])
-    return !![(SWELL_DelegateExtensions*)del swellPostMessage:hwnd msg:message wp:wParam lp:lParam];
-  return FALSE;
-}
-
-void SWELL_MessageQueue_Clear(HWND h)
-{
-  id del=[NSApp delegate];
-  if (del && [del respondsToSelector:@selector(swellPostMessageClearQ:)])
-    [(SWELL_DelegateExtensions*)del swellPostMessageClearQ:h];
-}
-
-
 
 // implementation of postmessage stuff
 
@@ -556,7 +580,8 @@ void SWELL_MessageQueue_Flush()
     }
     else
     {
-      SendMessage(p->hwnd,p->msg,p->wParam,p->lParam); 
+      if ([(id)p->hwnd respondsToSelector:@selector(swellCanPostMessage)] && [(id)p->hwnd swellCanPostMessage])
+        SendMessage(p->hwnd,p->msg,p->wParam,p->lParam); 
     }
     
     m_pmq_mutex->Enter();
@@ -643,15 +668,42 @@ static void SWELL_pmq_settimer(HWND h, UINT_PTR timerid, UINT rate, TIMERPROC tP
   m_pmq_size++;
 }
 
+BOOL PostMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+  if (WDL_NORMALLY(m_pmq_mutex != NULL))
+  {
+    return SWELL_Internal_PostMessage(hwnd,message,wParam,lParam);
+  }
+
+  // legacy passthrough to delegate if caller is using its own swell impl, not threadsafe
+  id del=[NSApp delegate];
+  if (del && [del respondsToSelector:@selector(swellPostMessage:msg:wp:lp:)])
+    return !![(SWELL_DelegateExtensions*)del swellPostMessage:hwnd msg:message wp:wParam lp:lParam];
+  return FALSE;
+}
+
+void SWELL_MessageQueue_Clear(HWND h)
+{
+  if (WDL_NORMALLY(m_pmq_mutex != NULL))
+  {
+    SWELL_Internal_PMQ_ClearAllMessages(h);
+  }
+  else
+  {
+    id del=[NSApp delegate];
+    if (del && [del respondsToSelector:@selector(swellPostMessageClearQ:)])
+      [(SWELL_DelegateExtensions*)del swellPostMessageClearQ:h];
+  }
+}
+
 BOOL SWELL_Internal_PostMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
   if (!hwnd||!m_pmq_mutex) return FALSE;
-  if (![(id)hwnd respondsToSelector:@selector(swellCanPostMessage)]) return FALSE;
-  
+
   BOOL ret=FALSE;
   m_pmq_mutex->Enter();
   
-  if ((m_pmq_empty||m_pmq_size<MAX_POSTMESSAGE_SIZE) && [(id)hwnd swellCanPostMessage])
+  if (m_pmq_empty||m_pmq_size<MAX_POSTMESSAGE_SIZE)
   {
     PMQ_rec *rec=m_pmq_empty;
     if (rec) m_pmq_empty=rec->next;
@@ -681,7 +733,7 @@ BOOL SWELL_Internal_PostMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
   
   return ret;
 }
-
+#endif
 
 static bool s_rightclickemulate=true;
 
@@ -727,38 +779,36 @@ enum
 
 #endif
 
-void SWELL_DisableAppNap(int disable)
+void SWELL_DisableAppNap(int disable) { SWELL_DisableAppNapEx(disable,0); }
+
+void SWELL_DisableAppNapEx(int disable, int flags)
 {
   if (!g_swell_terminating && floor(NSFoundationVersionNumber) > 945.00) // 10.9+
   {
-    static int cnt;
-    static id obj;
+    static int s_cnt, s_lflags;
+    static id s_obj;
 
-    cnt += disable;
+    s_cnt += disable;
 
+    bool force_del = false;
     @try
     {
-      if (cnt > 0)
+      if ((flags & 1) && flags != s_lflags) { s_lflags = flags; force_del = true; }
+      if (s_obj && (s_cnt <= 0 || force_del))
       {
-        if (!obj)
-        {
-          const NSActivityOptions  v = NSActivityLatencyCritical |  NSActivityIdleSystemSleepDisabled;
-
-          // beginActivityWithOptions returns an autoreleased object
-          obj = [[NSProcessInfo processInfo] beginActivityWithOptions:v reason:@"SWELL_DisableAppNap"];
-          if (obj) [obj retain];
-        }
+        // in case we crash somehow, don't want obj sticking around pointing to a stale object
+        id a = s_obj; s_obj = NULL;
+        [[NSProcessInfo processInfo] endActivity:a];
+        [a release]; // apparently releasing this is enough, without the endActivity call, but the docs are quite vague
       }
-      else
+      if (s_cnt > 0 && !s_obj)
       {
-        id a = obj;
-        if (a)
-        {
-          // in case we crash somehow, dont' want obj sticking around pointing to a stale object
-          obj = NULL;
-          [[NSProcessInfo processInfo] endActivity:a];
-          [a release]; // apparently releasing this is enough, without the endActivity call, but the docs are quite vague
-        }
+        NSActivityOptions v = NSActivityLatencyCritical |  NSActivityIdleSystemSleepDisabled;
+        if (s_lflags & 2) v |= NSActivityIdleDisplaySleepDisabled;
+
+        // beginActivityWithOptions returns an autoreleased object
+        s_obj = [[NSProcessInfo processInfo] beginActivityWithOptions:v reason:@"SWELL_DisableAppNap"];
+        if (s_obj) [s_obj retain];
       }
     }
     @catch (NSException *exception) {
@@ -769,26 +819,81 @@ void SWELL_DisableAppNap(int disable)
 }
 
 
-int SWELL_GetOSXVersion()
+BOOL EnumDisplayMonitors(HDC hdc, const LPRECT r, MONITORENUMPROC proc,LPARAM lParam)
 {
-  static SInt32 v;
-  if (!v)
+  // ignores hdc
+  NSArray *screens = [NSScreen screens];
+  const unsigned int ns = (unsigned int) [screens count];
+  for (unsigned int x = 0; x < ns; x ++)
   {
-    if (NSAppKitVersionNumber >= 1266.0) 
+    NSScreen *mon = [screens objectAtIndex:x];
+    if (mon)
     {
-      if (NSAppKitVersionNumber >= 1404.0)
-        v = 0x10b0;
+      NSRect tr=[mon frame];
+      RECT screen_rect,tmp;
+      NSRECT_TO_RECT(&tmp,tr);
+      if (r)
+      {
+        if (!IntersectRect(&screen_rect,r,&tmp))
+          continue;
+      }
       else
-        v = 0x10a0; // 10.10+ Gestalt(gsv) return 0x109x, so we bump this to 0x10a0
-    }
-    else 
-    {
-      SInt32 a = 0x1040;
-      Gestalt(gestaltSystemVersion,&a);
-      v=a;
+      {
+        screen_rect = tmp;
+      }
+      if (!proc((HMONITOR)mon,hdc,&screen_rect,lParam)) break;
     }
   }
-  return v;
+
+  return TRUE;
 }
+
+BOOL GetMonitorInfo(HMONITOR hmon, void *inf)
+{
+  if (!hmon) return FALSE;
+  MONITORINFOEX *a = (MONITORINFOEX*)inf;
+  if (a->cbSize < sizeof(MONITORINFO)) return FALSE;
+
+  NSScreen *mon = (NSScreen *)hmon;
+  NSRect tr=[mon frame];
+  NSRECT_TO_RECT(&a->rcMonitor,tr);
+  tr = [mon visibleFrame];
+  NSRECT_TO_RECT(&a->rcWork,tr);
+  a->dwFlags = 0;
+
+  if (a->cbSize > sizeof(MONITORINFO))
+  {
+    const int maxlen = (int) (a->cbSize - sizeof(MONITORINFO));
+    const int displayID = [[[mon deviceDescription] valueForKey:@"NSScreenNumber"] intValue];
+    snprintf(a->szDevice,maxlen,"DisplayID %d",displayID);
+
+
+    static bool init;
+    static CFDictionaryRef (*_IODisplayCreateInfoDictionary)(io_service_t framebuffer, IOOptionBits options);
+
+    if (!init)
+    {
+      init = true;
+      void *lib = dlopen("/System/Library/Frameworks/IOKit.framework/Versions/Current/IOKit",RTLD_LAZY);
+      if (lib)
+        *(void **)&_IODisplayCreateInfoDictionary = dlsym(lib,"IODisplayCreateInfoDictionary");
+    }
+
+    if (_IODisplayCreateInfoDictionary)
+    {
+      NSDictionary *deviceInfo = (NSDictionary *)_IODisplayCreateInfoDictionary(CGDisplayIOServicePort(displayID), kIODisplayOnlyPreferredName);
+      NSDictionary *names = [deviceInfo objectForKey:@"DisplayProductName"];
+      if ([names count] > 0)
+      {
+        NSString *s = [names objectForKey:[[names allKeys] objectAtIndex:0]];
+        if (s) SWELL_CFStringToCString(s,a->szDevice,maxlen);
+      }
+      [deviceInfo release];
+    }
+  }
+
+  return TRUE;
+}
+
 
 #endif

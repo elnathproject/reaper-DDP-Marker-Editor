@@ -91,38 +91,49 @@ static int CALLBACK WINAPI WDL_BrowseCallbackProc( HWND hwnd, UINT uMsg, LPARAM 
 #endif
 
 
-bool WDL_ChooseDirectory(HWND parent, const char *text, const char *initialdir, char *fn, int fnsize, bool preservecwd)
-{
-  char olddir[2048];
-  GetCurrentDirectory(sizeof(olddir),olddir);
 #ifdef _WIN32
-  char name[4096];
-  lstrcpyn_safe(name,initialdir?initialdir:"",sizeof(name));
-  BROWSEINFO bi={parent,NULL, name, text, BIF_RETURNONLYFSDIRS|BIF_NEWDIALOGSTYLE, WDL_BrowseCallbackProc, (LPARAM)name,};
-  LPITEMIDLIST idlist = SHBrowseForFolderUTF8( &bi );
-  if (idlist && SHGetPathFromIDListUTF8(idlist, name, sizeof(name)))
+struct WDL_FileBrowse_Dis {
+  enum { DLSZ = 10 };
+  WDL_FileBrowse_Dis(HWND par)
   {
-    IMalloc *m;
-    SHGetMalloc(&m);
-    m->Free(idlist);
-    lstrcpyn_safe(fn,name,fnsize);
-    return true;
+    m_par = par;
+    memset(m_dislist,0,sizeof(m_dislist));
+    if (par) EnableOwnerWnds(par,0);
   }
-  return false;
-
-#else
-  bool r = BrowseForDirectory(text,initialdir,fn,fnsize);
-  if (preservecwd) SetCurrentDirectory(olddir);
-  return r;
+  ~WDL_FileBrowse_Dis()
+  {
+    if (m_dislist[0]) EnableOwnerWnds(m_par, 1);
+  }
+  void EnableOwnerWnds(HWND p, int en)
+  {
+    int limit = 0, dlsz = 0;
+    HWND t;
+    while (NULL != (t = GetParent(p)) && limit++ < 20)
+    {
+      p = t;
+      if (!(GetWindowLong(p,GWL_STYLE)&WS_CHILD) && !en != !IsWindowEnabled(p))
+      {
+        if (!en)
+        {
+          EnableWindow(p,0);
+          m_dislist[dlsz] = p;
+          if (++dlsz == DLSZ) break;
+        }
+        else
+        {
+          for (dlsz = 0; dlsz < DLSZ && m_dislist[dlsz] != p && m_dislist[dlsz]; dlsz++);
+          if (dlsz < DLSZ && m_dislist[dlsz] == p) EnableWindow(p,1);
+        }
+      }
+    }
+  }
+  HWND m_par, m_dislist[DLSZ];
+};
 #endif
-}
 
-static const char *stristr(const char* a, const char* b)
-{
-  const size_t n = strlen(a), len = strlen(b);
-  for (size_t i = 0; i+len <= n; ++i) if (!strnicmp(a+i, b, len)) return a+i;
-  return NULL;
-}
+#ifdef _WIN32
+bool wdl_use_legacy_filebrowse;
+#endif
 
 bool WDL_ChooseFileForSave(HWND parent, 
                                       const char *text, 
@@ -145,13 +156,17 @@ bool WDL_ChooseFileForSave(HWND parent,
   char cwd[2048];
   GetCurrentDirectory(sizeof(cwd),cwd);
 
+  while (defext && *defext == '.') defext++; // this function can be passed defext of either .wav or wav, we always want it to be the latter
+
 #ifdef _WIN32
+  WDL_FileBrowse_Dis win32disfix(parent);
   char temp[4096];
   memset(temp,0,sizeof(temp));
   if (initialfile) lstrcpyn_safe(temp,initialfile,sizeof(temp));
   WDL_fixfnforopenfn(temp);
 
 #ifdef WDL_FILEBROWSE_WIN7VISTAMODE
+  if (!wdl_use_legacy_filebrowse)
   {
     Win7FileDialog fd(text, 1);
     if(fd.inited())
@@ -172,7 +187,9 @@ bool WDL_ChooseFileForSave(HWND parent,
         {
           if(*p) p+=strlen(p)+1;
           if(!*p) break;
-          if(stristr(p, defext)) 
+          const char *ext = WDL_get_fileext(p);
+          if (*ext == '.') ext++;
+          if(!stricmp(ext,defext))
           {
             fd.setFileTypeIndex(i+1);
             break;
@@ -238,7 +255,11 @@ bool WDL_ChooseFileForSave(HWND parent,
   }
   else
   {
-    if (defext && *defext == '.') initialfile = defext; // SWELL supports default extension in filename field
+    if (defext && *defext)
+    {
+      snprintf(if_temp,sizeof(if_temp),".%s",defext); // SWELL treats initialfile of ".ext" as default extension
+      initialfile = if_temp;
+    }
   }
 
   bool r = BrowseForSaveFile(text,initialdir,initialfile,extlist,fn,fnsize);
@@ -273,11 +294,12 @@ char *WDL_ChooseFileForOpen2(HWND parent,
   GetCurrentDirectory(sizeof(olddir),olddir);
 
 #ifdef _WIN32
+  WDL_FileBrowse_Dis win32disfix(parent);
 
 #ifdef WDL_FILEBROWSE_WIN7VISTAMODE
-  if (allowmul!=1)
+  if (!wdl_use_legacy_filebrowse && allowmul!=1)
   {
-    Win7FileDialog fd(text);
+    Win7FileDialog fd(text, 0);
     if(fd.inited())
     {
       //vista+ file open dialog
@@ -293,7 +315,7 @@ char *WDL_ChooseFileForOpen2(HWND parent,
         {
           if(*p) p+=strlen(p)+1;
           if(!*p) break;
-          if(stristr(p, defext)) 
+          if(WDL_stristr(p, defext))
           {
             fd.setFileTypeIndex(i+1);
             break;
@@ -308,6 +330,7 @@ char *WDL_ChooseFileForOpen2(HWND parent,
       {
         char temp[4096];
         lstrcpyn_safe(temp,initialfile,sizeof(temp));
+        WDL_fixfnforopenfn(temp);
         //check for folder name
         if (WDL_remove_filepart(temp))
         {
@@ -440,4 +463,69 @@ char *WDL_ChooseFileForOpen(HWND parent,
                                         reshead
 #endif
                                         );
+}
+
+
+bool WDL_ChooseDirectory(HWND parent,
+  const char *text,
+  const char *initialdir,
+  char *fn,
+  int fnsize,
+  bool preservecwd)
+{
+  char olddir[2048];
+  GetCurrentDirectory(sizeof(olddir), olddir);
+
+#ifdef _WIN32
+#ifdef WDL_FILEBROWSE_WIN7VISTAMODE
+
+  if (!wdl_use_legacy_filebrowse)
+  {
+    WDL_FileBrowse_Dis win32disfix(parent);
+
+    Win7FileDialog fd(text, 2);
+    if (fd.inited())
+    {
+      if (initialdir && initialdir[0])
+      {
+        char temp[4096];
+        lstrcpyn_safe(temp, initialdir, sizeof(temp));
+        WDL_fixfnforopenfn(temp);
+        fd.setFolder(temp, 0);
+      }
+      else
+      {
+        fd.setFolder(olddir, 0);
+      }
+
+      bool ret=fd.show(parent);
+      if (ret) fd.getResult(fn, fnsize);
+      if (preservecwd) SetCurrentDirectory(olddir);
+      return ret;
+    }
+  }
+
+#endif
+
+  char name[4096];
+  lstrcpyn_safe(name, initialdir ? initialdir : "", sizeof(name));
+  BROWSEINFO bi={parent,NULL, name, text, BIF_RETURNONLYFSDIRS|BIF_NEWDIALOGSTYLE, WDL_BrowseCallbackProc, (LPARAM)name,};
+  LPITEMIDLIST idlist = SHBrowseForFolderUTF8( &bi );
+  if (idlist && SHGetPathFromIDListUTF8(idlist, name, sizeof(name)))
+  {
+    IMalloc *m;
+    SHGetMalloc(&m);
+    m->Free(idlist);
+    lstrcpyn_safe(fn, name, fnsize);
+    return true;
+  }
+  return false;
+
+#else
+
+  bool r = BrowseForDirectory(text,initialdir,fn,fnsize);
+  if (preservecwd) SetCurrentDirectory(olddir);
+  return r;
+
+#endif
 }

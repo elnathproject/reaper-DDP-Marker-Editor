@@ -1,6 +1,7 @@
 #ifndef _LICE_COMBINE_H_
 #define _LICE_COMBINE_H_
 
+#include "../wdltypes.h"
 
 #if defined(_MSC_VER)
 #pragma warning(disable:4244) // float-to-int
@@ -330,11 +331,20 @@ public:
   }
 };
 
+class _LICE_CombinePixelsThreeEighthMix2FAST
+{
+public:
+  static inline void doPixFAST(LICE_pixel *dest, LICE_pixel src)    // src is pre-three-eighthed and masked
+  {
+    LICE_pixel tmp = *dest;
+    *dest = ((tmp>>1) &0x7f7f7f7f) + ((tmp>>3) &0x1f1f1f1f) + src;
+  }
+};
 
 class _LICE_CombinePixelsThreeQuarterMix2FAST
 {
 public:
-  static inline void doPixFAST(LICE_pixel *dest, LICE_pixel src)    // src is pre-quartered and masked
+  static inline void doPixFAST(LICE_pixel *dest, LICE_pixel src)    // src is pre-three-quartered and masked
   {
     *dest = ((*dest>>2) &0x3f3f3f3f) + src;
   }
@@ -810,5 +820,27 @@ public:
     }
      
 typedef void (*LICE_COMBINEFUNC)(LICE_pixel_chan *dest, int r, int g, int b, int a, int alpha);
-   
+
+static void WDL_STATICFUNC_UNUSED __LICE_SC_INTERNAL(int &x, int __sc) {
+  const WDL_INT64 t = (((WDL_INT64) x*(__sc))/256);
+  x = (int) wdl_clamp(t, -WDL_INT64_CONST(0x80000000), WDL_INT64_CONST(0x7fffffff));
+}
+static void __LICE_SCU_INTERNAL(int &x, int __sc) {
+  const WDL_UINT64 t = (((WDL_UINT64) x*(__sc))>>8);
+  x = (unsigned int) wdl_min(t, WDL_UINT64_CONST(0xffffffff));
+}
+
+#if defined(_WIN32) || (defined(__APPLE__) && !defined(__LP64__))
+static void WDL_STATICFUNC_UNUSED __LICE_SC_INTERNAL(LONG &x, int __sc) {
+  const WDL_INT64 t = (((WDL_INT64) x*(__sc))/256);
+  x = (LONG) wdl_clamp(t, -WDL_INT64_CONST(0x80000000), WDL_INT64_CONST(0x7fffffff));
+}
+#endif
+
+static void WDL_STATICFUNC_UNUSED __LICE_SC_INTERNAL(float &x, int __sc) { x = (float) (((double)x * __sc) / 256.0); }
+static void WDL_STATICFUNC_UNUSED __LICE_SC_INTERNAL(double &x, int __sc) { x = (x * __sc) / 256.0; }
+
+#define __LICE_SC(x) __LICE_SC_INTERNAL(x,__sc)
+#define __LICE_SCU(x) __LICE_SCU_INTERNAL(x,__sc)
+
 #endif // _LICE_COMBINE_H_

@@ -27,6 +27,8 @@
 #include "../lice/lice.h"
 #include "../assocarray.h"
 
+int wdl_virtwnd_alphaignore_level;
+
 WDL_VWnd_Painter::WDL_VWnd_Painter()
 {
   m_GSC=0;
@@ -37,11 +39,13 @@ WDL_VWnd_Painter::WDL_VWnd_Painter()
 
   m_paint_xorig=m_paint_yorig=0;
   m_cur_hwnd=0;
+  memset(&m_ps,0,sizeof(m_ps));
   m_wantg=-1;
   m_gradstart=0.5;
   m_gradslope=0.2;
   m_bgcache=0;
   m_render_scale = WDL_VWND_SCALEBASE;
+  m_advisory_scale = WDL_VWND_SCALEBASE;
 }
 
 WDL_VWnd_Painter::~WDL_VWnd_Painter()
@@ -87,12 +91,13 @@ void WDL_VWnd_Painter::DoPaintBackground(LICE_IBitmap *bmOut, int bgcolor, const
 
       if (m_bgcache && !xoffs && !yoffs)
       {
+        const int sinfo2 = bmOut ? (int)bmOut->Extended(LICE_EXT_GET_ADVISORY_SCALING,NULL) : 0;
         if (m_bgbmtintUnderMode)
         {
-          LICE_IBitmap *tmp = m_bgcache->GetCachedBG(wnd_w, wnd_h, this, m_bgbm->bgimage);
+          LICE_IBitmap *tmp = m_bgcache->GetCachedBG(wnd_w, wnd_h, sinfo2, this, m_bgbm->bgimage);
           if (!tmp)
           {
-            tmp = m_bgcache->SetCachedBG(wnd_w, wnd_h, NULL, this, m_bgbm->bgimage);
+            tmp = m_bgcache->SetCachedBG(wnd_w, wnd_h, sinfo2, NULL, this, m_bgbm->bgimage);
             
             // if added to cache, scale and copy alpha information
             if (tmp) WDL_VirtualWnd_ScaledBlitBG(tmp, m_bgbm, 0, 0, wnd_w, wnd_h,
@@ -119,7 +124,7 @@ void WDL_VWnd_Painter::DoPaintBackground(LICE_IBitmap *bmOut, int bgcolor, const
         else
         {
           // tint-over mode, we can render then cache
-          LICE_IBitmap *tmp = m_bgcache->GetCachedBG(wnd_w, wnd_h, this, m_bgbm->bgimage);
+          LICE_IBitmap *tmp = m_bgcache->GetCachedBG(wnd_w, wnd_h, sinfo2, this, m_bgbm->bgimage);
           if (tmp)
           {
             LICE_Blit(bmOut, tmp, clipr->left, clipr->top, clipr->left, clipr->top, clipr->right - clipr->left, clipr->bottom - clipr->top, 1.0f, LICE_BLIT_MODE_COPY);
@@ -131,7 +136,7 @@ void WDL_VWnd_Painter::DoPaintBackground(LICE_IBitmap *bmOut, int bgcolor, const
               wnd_w,
               wnd_h,
               1.0, LICE_BLIT_MODE_COPY | fflags);
-            m_bgcache->SetCachedBG(wnd_w, wnd_h, bmOut, this, m_bgbm->bgimage);
+            m_bgcache->SetCachedBG(wnd_w, wnd_h, sinfo2, bmOut, this, m_bgbm->bgimage);
           }
         }
       }
@@ -242,16 +247,24 @@ void WDL_VWnd_Painter::DoPaintBackground(LICE_IBitmap *bmOut, int bgcolor, const
 
 }
 
-void WDL_VWnd_Painter::PaintBegin(HWND hwnd, int bgcolor, const RECT *limitBGrect, const RECT *windowRect)
+void WDL_VWnd_Painter::PaintBegin(HWND hwnd, int bgcolor, const RECT *limitBGrect, const RECT *windowRect, HDC hdcOut, const RECT *clip_r)
 {
-  if (!hwnd) return;
+  if (!hwnd && (!windowRect||!hdcOut||!clip_r)) return;
   if (!m_cur_hwnd)
   {
-    if (BeginPaint(hwnd,&m_ps)) 
+    if (hwnd)
     {
-      m_cur_hwnd=hwnd;
+      if (BeginPaint(hwnd,&m_ps)) 
+      {
+        m_cur_hwnd=hwnd;
+      }
     }
-    if (m_cur_hwnd)
+    else
+    {
+      m_ps.hdc = hdcOut;
+      m_ps.rcPaint = *clip_r;
+    }
+    if (m_cur_hwnd || !hwnd)
     {
       RECT rrr;
       if (windowRect) rrr=*windowRect;
@@ -284,6 +297,8 @@ void WDL_VWnd_Painter::PaintBegin(HWND hwnd, int bgcolor, const RECT *limitBGrec
       if (wnd_h<0)wnd_h=-wnd_h;
 
       if (!m_bm) m_bm=new LICE_SysBitmap;
+
+      m_bm->Extended(LICE_EXT_SET_ADVISORY_SCALING,&m_advisory_scale);
       
       if (m_bm->getWidth()<wnd_w || m_bm->getHeight() < wnd_h)
       {
@@ -311,18 +326,18 @@ void WDL_VWnd_Painter::PaintBegin(HWND hwnd, int bgcolor, const RECT *limitBGrec
 
         if (tr.left < tr.right && tr.top < tr.bottom)
         {
-          int w=lbg.right-lbg.left;
-          int h=lbg.bottom-lbg.top;
+          const int bgw = lbg.right-lbg.left, bgh = lbg.bottom-lbg.top;
 
-          int x=lbg.left - m_paint_xorig;
-          int y=lbg.top - m_paint_yorig;
-          LICE_SubBitmap bm(m_bm,x,y,w,h);
-          tr.left -= wdl_max(x,0);
-          tr.right -= wdl_max(x,0);
-          tr.bottom -= wdl_max(y,0);
-          tr.top -= wdl_max(y,0);
+          const int xl = lbg.left - m_paint_xorig, yl = lbg.top - m_paint_yorig;
+          const int xo = wdl_min(xl,0), yo = wdl_min(yl,0);
+          const int use_w = bgw + xo, use_h = bgh + yo;
+          if (use_w > 0 && use_h > 0)
+          {
+            LICE_SubBitmap bm(m_bm, wdl_max(xl,0), wdl_max(yl,0), use_w, use_h);
 
-          DoPaintBackground(&bm,bgcolor,&tr, w,h,-m_paint_xorig + wdl_min(x,0), -m_paint_yorig + wdl_min(y,0));
+            OffsetRect(&tr, -lbg.left,-lbg.top);
+            DoPaintBackground(&bm,bgcolor,&tr, bgw,bgh, xo, yo);
+          }
         }
       }
     }
@@ -357,17 +372,17 @@ static BOOL CALLBACK enumProc(HWND hwnd,LPARAM lParam)
 }
 #endif
 
-void WDL_VWnd_Painter::PaintEnd()
+void WDL_VWnd_Painter::PaintEnd(int xoffs, int yoffs)
 {
   m_bgbm=0;
   m_bgbmtintUnderMode = false;
   m_bgbmtintcolor = -1;
-  if (!m_cur_hwnd) return;
+  if (!m_cur_hwnd && !m_ps.hdc) return;
   if (m_bm)
   {
 #ifdef _WIN32
     HRGN rgnsave=0;
-    if (1)
+    if (m_cur_hwnd)
     {
       enumInfo a={0,m_cur_hwnd,&m_ps.rcPaint};
       EnumChildWindows(m_cur_hwnd,enumProc,(LPARAM)&a);
@@ -380,7 +395,7 @@ void WDL_VWnd_Painter::PaintEnd()
         DeleteObject(a.rgn);
       }
     }
-    BitBlt(m_ps.hdc,m_ps.rcPaint.left,m_ps.rcPaint.top,
+    BitBlt(m_ps.hdc,xoffs+m_ps.rcPaint.left,yoffs+m_ps.rcPaint.top,
                     m_ps.rcPaint.right-m_ps.rcPaint.left,
                     m_ps.rcPaint.bottom-m_ps.rcPaint.top,
                     m_bm->getDC(),m_ps.rcPaint.left-m_paint_xorig,m_ps.rcPaint.top-m_paint_yorig,SRCCOPY);
@@ -398,7 +413,7 @@ void WDL_VWnd_Painter::PaintEnd()
     {
       RECT p2 = m_ps.rcPaint;
       RenderScaleRect(&p2);
-      StretchBlt(m_ps.hdc,m_ps.rcPaint.left,m_ps.rcPaint.top,
+      StretchBlt(m_ps.hdc,xoffs+m_ps.rcPaint.left,yoffs+m_ps.rcPaint.top,
              m_ps.rcPaint.right-m_ps.rcPaint.left,
              m_ps.rcPaint.bottom-m_ps.rcPaint.top,
              m_bm->getDC(),
@@ -410,15 +425,19 @@ void WDL_VWnd_Painter::PaintEnd()
     }
     else
     {
-      BitBlt(m_ps.hdc,m_ps.rcPaint.left,m_ps.rcPaint.top,
+      BitBlt(m_ps.hdc,xoffs+m_ps.rcPaint.left,yoffs+m_ps.rcPaint.top,
              m_ps.rcPaint.right-m_ps.rcPaint.left,
              m_ps.rcPaint.bottom-m_ps.rcPaint.top,
              m_bm->getDC(),m_ps.rcPaint.left-m_paint_xorig,m_ps.rcPaint.top-m_paint_yorig,SRCCOPY);
     }
 #endif
   }
-  EndPaint(m_cur_hwnd,&m_ps);
-  m_cur_hwnd=0;
+  if (m_cur_hwnd) 
+  {
+    EndPaint(m_cur_hwnd,&m_ps);
+    m_cur_hwnd=0;
+  }
+  m_ps.hdc=NULL;
 }
 
 void WDL_VWnd_Painter::GetPaintInfo(RECT *rclip, int *xoffsdraw, int *yoffsdraw)
@@ -434,7 +453,7 @@ void WDL_VWnd_Painter::GetPaintInfo(RECT *rclip, int *xoffsdraw, int *yoffsdraw)
 
 void WDL_VWnd_Painter::tintRect(LICE_IBitmap *bmOut, const RECT *clipr, int xoffs, int yoffs, bool isCopy)
 {
-  if (m_bgbmtintcolor>=0)
+  if (m_bgbmtintcolor>=0 || isCopy)
   {
     if (isCopy)
     {
@@ -498,14 +517,15 @@ void WDL_VWnd_Painter::PaintBGCfg(WDL_VirtualWnd_BGCfg *bitmap, const RECT *coor
   }
 }
 
-void WDL_VWnd_Painter::PaintVirtWnd(WDL_VWnd *vwnd, int borderflags)
+void WDL_VWnd_Painter::PaintVirtWnd(WDL_VWnd *vwnd, int borderflags, int x_xlate, int y_xlate)
 {
   RECT tr=m_ps.rcPaint;
   RenderScaleRect(&tr);
-  if (!m_bm||!m_cur_hwnd|| !vwnd->IsVisible()) return;
+  if (!m_bm||(!m_cur_hwnd&&!m_ps.hdc)|| !vwnd->IsVisible()) return;
 
   RECT r;
   vwnd->GetPosition(&r); // maybe should use GetPositionPaintExtent or GetPositionPaintOverExtent ?
+  OffsetRect(&r,x_xlate,y_xlate);
   RenderScaleRect(&r);
   const int rscale = GetRenderScale();
 
@@ -516,17 +536,19 @@ void WDL_VWnd_Painter::PaintVirtWnd(WDL_VWnd *vwnd, int borderflags)
 
   if (tr.bottom > tr.top && tr.right > tr.left)
   {
+    const int xorig = m_paint_xorig - x_xlate * rscale / WDL_VWND_SCALEBASE;
+    const int yorig = m_paint_yorig - y_xlate * rscale / WDL_VWND_SCALEBASE;
     tr.left -= m_paint_xorig;
     tr.right -= m_paint_xorig;
     tr.top -= m_paint_yorig;
     tr.bottom -= m_paint_yorig;
     vwnd->SetCurPainter(this);
-    vwnd->OnPaint(m_bm,-m_paint_xorig,-m_paint_yorig,&tr,rscale);
+    vwnd->OnPaint(m_bm,-xorig,-yorig,&tr,rscale);
     if (borderflags)
     {
       PaintBorderForRect(&r,borderflags);
     }
-    if (vwnd->WantsPaintOver()) vwnd->OnPaintOver(m_bm,-m_paint_xorig,-m_paint_yorig,&tr,rscale);
+    if (vwnd->WantsPaintOver()) vwnd->OnPaintOver(m_bm,-xorig,-yorig,&tr,rscale);
     vwnd->SetCurPainter(NULL);
 
   }
@@ -549,7 +571,7 @@ void WDL_VWnd_Painter::PaintBorderForHWND(HWND hwnd, int borderflags)
 
 void WDL_VWnd_Painter::PaintBorderForRect(const RECT *r, int borderflags)
 {
-  if (!m_bm|| !m_cur_hwnd||!borderflags) return;
+  if (!m_bm|| (!m_cur_hwnd && !m_ps.hdc) ||!borderflags) return;
   RECT rrr = *r;
   RenderScaleRect(&rrr);
   rrr.left-=m_paint_xorig;
@@ -600,12 +622,15 @@ WDL_VWnd::WDL_VWnd()
   m_lastmouseidx=-1;
   m_userdata=0;
   m_curPainter=0;
+  m_focused_child = -2;
 }
 
 WDL_VWnd::~WDL_VWnd() 
 { 
   if (m_children) 
   {
+    WDL_VWnd *cap = m_children->Get(m_captureidx);
+    if (cap) cap->OnCaptureLost();
     m_children->Empty(true); 
     delete m_children;
   }
@@ -715,8 +740,10 @@ void WDL_VWnd::SetChildPosition(WDL_VWnd *ch, int pos)
       if (pos>x) pos--;
       if (pos != x)
       {
+        WDL_VWnd * const cap = m_children->Get(m_captureidx);
         m_children->Delete(x);
         m_children->Insert(pos,ch);
+        if (cap) m_captureidx = m_children->Find(cap);
       }
       return;
     }
@@ -730,8 +757,15 @@ void WDL_VWnd::AddChild(WDL_VWnd *wnd, int pos)
 
   wnd->SetParent(this);
   if (!m_children) m_children=new WDL_PtrList<WDL_VWnd>;
-  if (pos<0||pos>=m_children->GetSize()) m_children->Add(wnd);
-  else m_children->Insert(pos,wnd);
+  if (pos<0||pos>=m_children->GetSize())
+  {
+    m_children->Add(wnd);
+  }
+  else
+  {
+    m_children->Insert(pos,wnd);
+    if (pos <= m_captureidx) m_captureidx++;
+  }
   if (m__iaccess) m__iaccess->ClearCaches();
 }
 
@@ -754,11 +788,17 @@ void WDL_VWnd::RemoveChild(WDL_VWnd *wnd, bool dodel)
   int idx=m_children ? m_children->Find(wnd) : -1;
   if (idx>=0) 
   {
-    if (!dodel)
+    if (idx == m_captureidx)
     {
-      WDL_VWnd *ch = m_children->Get(idx);
-      if (ch) ch->SetParent(NULL);
+      wnd->OnCaptureLost();
+      m_captureidx = -1;
     }
+    else if (idx < m_captureidx)
+    {
+      m_captureidx--;
+    }
+
+    if (!dodel) wnd->SetParent(NULL);
     m_children->Delete(idx,dodel);
   }
   if (m__iaccess) m__iaccess->ClearCaches();
@@ -770,7 +810,7 @@ void WDL_VWnd::OnPaint(LICE_IBitmap *drawbm, int origin_x, int origin_y, RECT *c
   if (m_children) for (x = m_children->GetSize()-1; x >=0; x --)
   {
     WDL_VWnd *ch=m_children->Get(x);
-    if (ch->IsVisible())
+    if (PrepareToDrawChild(ch,0) && ch->IsVisible())
     {
       RECT re;
       ch->GetPosition(&re);
@@ -807,7 +847,7 @@ void WDL_VWnd::OnPaintOver(LICE_IBitmap *drawbm, int origin_x, int origin_y, REC
   if (m_children) for (x = m_children->GetSize()-1; x >=0; x --)
   {
     WDL_VWnd *ch=m_children->Get(x);
-    if (ch->IsVisible() && ch->WantsPaintOver())
+    if (PrepareToDrawChild(ch,1) && ch->IsVisible() && ch->WantsPaintOver())
     {
       RECT re;
       ch->GetPosition(&re);
@@ -852,6 +892,9 @@ void WDL_VWnd::RemoveAllChildren(bool dodel)
 {
   if (m_children) 
   {
+    WDL_VWnd *cap = m_children->Get(m_captureidx);
+    if (cap) cap->OnCaptureLost();
+    m_captureidx = -1;
     if (!dodel) // update parent pointers
     {
       int x;
@@ -871,7 +914,7 @@ WDL_VWnd *WDL_VWnd::VirtWndFromPoint(int xpos, int ypos, int maxdepth)
   if (m_children) for (x = 0; x < m_children->GetSize(); x++)
   {
     WDL_VWnd *wnd=m_children->Get(x);
-    if (wnd->IsVisible())
+    if (wnd->IsVisible() && !wnd->DoNotHitTest())
     {
       RECT r;
       wnd->GetPosition(&r);
@@ -964,31 +1007,12 @@ void WDL_VWnd::OnMouseMove(int xpos, int ypos)
   if (!wnd) 
   {
     wnd=VirtWndFromPoint(xpos,ypos,0);
-    if (wnd) // todo: stuff so if the mouse goes out of the window completely, the virtualwnd gets notified
-    {
-      int idx=m_children->Find(wnd);
-      if (idx != m_lastmouseidx)
-      {
-        WDL_VWnd *t=m_children->Get(m_lastmouseidx);
-        if (t)
-        {
-          RECT r;
-          t->GetPosition(&r);
-          t->OnMouseMove(xpos-r.left,ypos-r.top);
-        }
-        if (chk.isOK()) m_lastmouseidx=idx;
-      }
-    }
-    else
+    int idx = wnd ? m_children->Find(wnd) : -1;
+    if (idx != m_lastmouseidx)
     {
       WDL_VWnd *t=m_children->Get(m_lastmouseidx);
-      if (t)
-      {
-        RECT r;
-        t->GetPosition(&r);
-        t->OnMouseMove(xpos-r.left,ypos-r.top);
-      }
-      if (chk.isOK()) m_lastmouseidx=-1;
+      if (t) t->OnMouseMove(-1000,-1000);
+      if (chk.isOK()) m_lastmouseidx=idx;
     }
   }
 
@@ -1059,11 +1083,12 @@ void WDL_VWnd::GetPositionInTopVWnd(RECT *r)
 class WDL_VirtualWnd_BGCfgCache_img
 {
 public:
-  WDL_VirtualWnd_BGCfgCache_img(int szinfo, LICE_IBitmap *image, unsigned int now)
+  WDL_VirtualWnd_BGCfgCache_img(unsigned int szinfo, int szinfo2, LICE_IBitmap *image, unsigned int now)
   {
     lastowner=0;
     bgimage=image;
     sizeinfo=szinfo;
+    scalinginfo=szinfo2;
     lastused=now;
   }
   ~WDL_VirtualWnd_BGCfgCache_img()
@@ -1073,12 +1098,18 @@ public:
 
   LICE_IBitmap *bgimage;
   unsigned int sizeinfo; // (h<<16)+w
+  int scalinginfo; // advisory scaling
   unsigned int lastused; // last used time
   void *lastowner;
 
-  static int compar(const WDL_VirtualWnd_BGCfgCache_img **a, const WDL_VirtualWnd_BGCfgCache_img ** b)
+  static int comparfunc(const WDL_VirtualWnd_BGCfgCache_img *a, const WDL_VirtualWnd_BGCfgCache_img *b)
   {
-    return (*a)->sizeinfo - (*b)->sizeinfo;
+    if (a->scalinginfo < b->scalinginfo) return -1;
+    if (a->scalinginfo > b->scalinginfo) return 1;
+    if (a->sizeinfo < b->sizeinfo) return -1;
+    if (a->sizeinfo > b->sizeinfo) return 1;
+    return 0;
+    
   }
 };
 
@@ -1086,23 +1117,16 @@ public:
 class WDL_VirtualWnd_BGCfgCache_ar
 {
 public:
-  WDL_VirtualWnd_BGCfgCache_ar() : m_cachelist(compar, NULL, NULL, destrval) { }
+  WDL_VirtualWnd_BGCfgCache_ar() : m_cachelist(destrval) { }
   ~WDL_VirtualWnd_BGCfgCache_ar() {  }
 
-  WDL_AssocArray<const LICE_IBitmap *,  WDL_PtrList<WDL_VirtualWnd_BGCfgCache_img> * > m_cachelist;
+  WDL_KeyedArray<const LICE_IBitmap *,  WDL_PtrList<WDL_VirtualWnd_BGCfgCache_img> * > m_cachelist;
 
   static void destrval(WDL_PtrList<WDL_VirtualWnd_BGCfgCache_img> *list)
   {
     if (list) list->Empty(true);
     delete list;
   }
-  static int compar(const LICE_IBitmap **a, const LICE_IBitmap ** b)
-  {
-    if ((*a) < (*b)) return -1;
-    if ((*a) > (*b)) return 1;
-    return 0;
-  }
-
 };
 
 
@@ -1122,15 +1146,15 @@ void WDL_VirtualWnd_BGCfgCache::Invalidate()
   m_ar->m_cachelist.DeleteAll();
 }
 
-LICE_IBitmap *WDL_VirtualWnd_BGCfgCache::GetCachedBG(int w, int h, void *owner_hint, const LICE_IBitmap *bgbmp)
+LICE_IBitmap *WDL_VirtualWnd_BGCfgCache::GetCachedBG(int w, int h, int sinfo2, void *owner_hint, const LICE_IBitmap *bgbmp)
 {
   if (w<1 || h<1 || w>65535 || h>65535) return NULL;
 
   WDL_PtrList<WDL_VirtualWnd_BGCfgCache_img> *cache = m_ar->m_cachelist.Get(bgbmp);
   if (!cache) return NULL;
 
-  WDL_VirtualWnd_BGCfgCache_img tmp((h<<16)+w,NULL,0);
-  WDL_VirtualWnd_BGCfgCache_img *r  = cache->Get(cache->FindSorted(&tmp,WDL_VirtualWnd_BGCfgCache_img::compar));
+  WDL_VirtualWnd_BGCfgCache_img tmp((h<<16)+w,sinfo2,NULL,0);
+  WDL_VirtualWnd_BGCfgCache_img *r  = cache->Get(cache->FindSorted(&tmp,WDL_VirtualWnd_BGCfgCache_img::comparfunc));
   if (r)
   {
     r->lastused = GetTickCount();
@@ -1140,10 +1164,25 @@ LICE_IBitmap *WDL_VirtualWnd_BGCfgCache::GetCachedBG(int w, int h, void *owner_h
   return NULL;
 }
 
-LICE_IBitmap *WDL_VirtualWnd_BGCfgCache::SetCachedBG(int w, int h, LICE_IBitmap *bmCopy, void *owner_hint, const LICE_IBitmap *bgbmp)
+class MemBitmapScaleRef : public LICE_MemBitmap {
+  public:
+    MemBitmapScaleRef(int w, int h, int sc) : LICE_MemBitmap(w,h), m_scaling(sc) { }
+    int m_scaling;
+    virtual INT_PTR Extended(int id, void* data)
+    {
+      switch (id)
+      {
+        case LICE_EXT_GET_ADVISORY_SCALING: return m_scaling;
+        case LICE_EXT_SET_ADVISORY_SCALING: m_scaling = *(const int *)data; return 1;
+      }
+      return 0;
+    }
+};
+LICE_IBitmap *WDL_VirtualWnd_BGCfgCache::SetCachedBG(int w, int h, int sinfo2, LICE_IBitmap *bmCopy, void *owner_hint, const LICE_IBitmap *bgbmp)
 {
   if (w<1 || h<1 || w>65535 || h>65535) return NULL;
 
+  const unsigned int sinfo=(h<<16)+w;;
   WDL_PtrList<WDL_VirtualWnd_BGCfgCache_img> *cache = m_ar->m_cachelist.Get(bgbmp);
   if (!cache) 
   {
@@ -1154,37 +1193,39 @@ LICE_IBitmap *WDL_VirtualWnd_BGCfgCache::SetCachedBG(int w, int h, LICE_IBitmap 
   // caller should ALWAYS call GetCachedBG() and use that if present
 
   WDL_VirtualWnd_BGCfgCache_img *img = NULL;
-  unsigned int now = GetTickCount();
+  const DWORD now = GetTickCount();
   bool cacheAtWantSize = cache->GetSize()>=m_want_size;
   if (cacheAtWantSize || owner_hint)
   {
     int x;
     int bestpos=-1;
-    unsigned int bestt=0xffffff00;
+    DWORD best_age=0;
     for(x=0;x<cache->GetSize();x++)
     {
       WDL_VirtualWnd_BGCfgCache_img *a = cache->Get(x);
       if (owner_hint && a->lastowner == owner_hint)
       {
         cacheAtWantSize=true;
-        bestt = now-5000;
+        best_age = 5000;
         bestpos=x;
         break; // FOUND exact match!
       }
-      if (a->lastused < bestt) 
+      const DWORD age = now-a->lastused;
+      if (age > best_age) // find oldest entry
       {
-        bestt=a->lastused;
-        bestpos=x;
+        best_age = age;
+        bestpos = x;
       }
     }
 
-    if (cacheAtWantSize && (bestt < now-500 || cache->GetSize() >= m_max_size)) // use this slot if over 1000ms old, or if we're up against the max size
+    if (cacheAtWantSize && (best_age > 500 || cache->GetSize() >= m_max_size)) // use this slot if over 1000ms old, or if we're up against the max size
     {
       img = cache->Get(bestpos);
       cache->Delete(bestpos,false);
       if (img)
       {
-        img->sizeinfo = (h<<16)+w;
+        img->sizeinfo = sinfo;
+        img->scalinginfo = sinfo2;
         img->lastused = now;
       }
     }
@@ -1194,13 +1235,17 @@ LICE_IBitmap *WDL_VirtualWnd_BGCfgCache::SetCachedBG(int w, int h, LICE_IBitmap 
 
   if (!img)
   {
-    LICE_IBitmap *bmcp = new LICE_MemBitmap(w,h);
-    if (bmcp->getWidth()==w && bmcp->getHeight()==h) img = new WDL_VirtualWnd_BGCfgCache_img((h<<16)+w,bmcp,now);
+    LICE_IBitmap *bmcp = new MemBitmapScaleRef(w,h,sinfo2);
+    if (bmcp->getWidth()==w && bmcp->getHeight()==h) img = new WDL_VirtualWnd_BGCfgCache_img(sinfo,sinfo2,bmcp,now);
     else delete bmcp;
   }
   else
   {
-    if (img->bgimage) img->bgimage->resize(w,h);
+    if (img->bgimage) 
+    {
+      img->bgimage->Extended(LICE_EXT_SET_ADVISORY_SCALING,&sinfo2);
+      img->bgimage->resize(w,h);
+    }
   }
 
   if (img)
@@ -1208,7 +1253,7 @@ LICE_IBitmap *WDL_VirtualWnd_BGCfgCache::SetCachedBG(int w, int h, LICE_IBitmap 
     img->lastowner = owner_hint;
     if (bmCopy) LICE_Copy(img->bgimage, bmCopy);
 
-    cache->InsertSorted(img, WDL_VirtualWnd_BGCfgCache_img::compar);
+    cache->InsertSorted(img, WDL_VirtualWnd_BGCfgCache_img::comparfunc);
     return img->bgimage;
   }
   return NULL;
@@ -1291,7 +1336,8 @@ void WDL_VirtualWnd_PreprocessBGConfig(WDL_VirtualWnd_BGCfg *a)
   }
 
 
-  int flags=0xffff;
+  int flags = 0xffff; // if bit set, fully opaque
+  int flags2 = 0xffff;  // if bit set, fully transparent
   LICE_pixel_chan *ch = (LICE_pixel_chan *) a->bgimage->getBits();
   int span = a->bgimage->getRowSpan()*4;
   if (a->bgimage->isFlipped())
@@ -1300,7 +1346,6 @@ void WDL_VirtualWnd_PreprocessBGConfig(WDL_VirtualWnd_BGCfg *a)
     span=-span;
   }
 
-  // not sure if this works yet -- it needs more testing for sure
   bool isFull=true;
   if (a->bgimage_lt[0] ||a->bgimage_lt[1] || a->bgimage_rb[0] || a->bgimage_rb[1])
   {
@@ -1331,27 +1376,26 @@ void WDL_VirtualWnd_PreprocessBGConfig(WDL_VirtualWnd_BGCfg *a)
     {
       while (xstate<3 && x>=xdivs[xstate]) xstate++;
 
-      if (*chptr != 255)
+      const LICE_pixel_chan v = *chptr;
+      if (v != 255)
       {
-        if (isFull) 
-        {
-          flags=0;
-          break;
-        }
-        else 
-        {
-          flags &= ~(1<<(ystate*4 + xstate));
-          if (!flags) break;
-        }
+        if (isFull) flags=0;
+        else flags &= ~(1<<(ystate*4 + xstate));
       }
+      if (v > wdl_virtwnd_alphaignore_level)
+      {
+        if (isFull) flags2=0;
+        else flags2 &= ~(1<<(ystate*4 + xstate));
+      }
+      if (!flags && !flags2) break;
       chptr+=4;
     }
-    if (!flags) break;
+    if (!flags && !flags2) break;
 
     ch += span;
   }
 
-  a->bgimage_noalphaflags=flags;
+  a->bgimage_noalphaflags = flags | (flags2<<16);
 
 }
 
@@ -1458,11 +1502,6 @@ void WDL_VirtualWnd_ScaledBlitBG(LICE_IBitmap *dest,
   int right_margin=src->bgimage_rb[0];
   int bottom_margin=src->bgimage_rb[1];
 
-  int left_margin_out=src->bgimage_lt_out[0];
-  int top_margin_out=src->bgimage_lt_out[1];
-  int right_margin_out=src->bgimage_rb_out[0];
-  int bottom_margin_out=src->bgimage_rb_out[1];
-
   int sw=src->bgimage->getWidth();
   int sh=src->bgimage->getHeight();
 
@@ -1471,8 +1510,8 @@ void WDL_VirtualWnd_ScaledBlitBG(LICE_IBitmap *dest,
 
   if (clipx<destx) clipx=destx;
   if (clipy<desty) clipy=desty;
-  if (clipright>destx+destw) clipright=clipx+destw;
-  if (clipbottom>desty+desth) clipbottom=clipy+desth;
+  if (clipright>destx+destw) clipright=destx+destw;
+  if (clipbottom>desty+desth) clipbottom=desty+desth;
   
   if (left_margin<1||top_margin<1||right_margin<1||bottom_margin<1) 
   {
@@ -1499,9 +1538,18 @@ void WDL_VirtualWnd_ScaledBlitBG(LICE_IBitmap *dest,
     return;
   }
 
+  WDL_ASSERT(src->bgimage_lt_out[0]>0); // if pinklines are nonzero, yellowlines must be too (they are all 1-based)
+  WDL_ASSERT(src->bgimage_lt_out[1]>0); // if these fire, check for uninitialized bgimage_lt_out etc
+  WDL_ASSERT(src->bgimage_rb_out[0]>0);
+  WDL_ASSERT(src->bgimage_rb_out[1]>0);
+
+  const int left_margin_out   = src->bgimage_lt_out[0]-1;
+  const int top_margin_out    = src->bgimage_lt_out[1]-1;
+  const int right_margin_out  = src->bgimage_rb_out[0]-1;
+  const int bottom_margin_out = src->bgimage_rb_out[1]-1;
+
   // remove 1px additional margins from calculations
   left_margin--; top_margin--; right_margin--; bottom_margin--;
-  left_margin_out--; top_margin_out--; right_margin_out--; bottom_margin_out--;
 
   if (left_margin+right_margin>destw) 
   { 
@@ -1517,6 +1565,7 @@ void WDL_VirtualWnd_ScaledBlitBG(LICE_IBitmap *dest,
   }
 
   int no_alpha_flags=src->bgimage_noalphaflags;
+  if (!(mode & LICE_BLIT_USE_ALPHA)) no_alpha_flags &= 0xffff;
   int pass;
   int nbpass = 3;
   if (bottom_margin_out>0) 
@@ -1527,6 +1576,12 @@ void WDL_VirtualWnd_ScaledBlitBG(LICE_IBitmap *dest,
 
   bool no_lr=!!(mode & WDL_VWND_SCALEDBLITBG_IGNORE_LR);
 
+  int __sc = (int) dest->Extended(LICE_EXT_GET_ADVISORY_SCALING,NULL);
+  if (__sc < 1) __sc=256;
+  const int lm = (left_margin*__sc)>>8, 
+            rm = (right_margin*__sc)>>8, 
+            lmod = (left_margin_out*__sc)>>8, 
+            rmod = (right_margin_out*__sc)>>8;
 
   for (pass=(top_margin_out> 0 ? -1 : 0); pass<nbpass; pass++)
   {
@@ -1536,36 +1591,36 @@ void WDL_VirtualWnd_ScaledBlitBG(LICE_IBitmap *dest,
     switch (pass)
     {
       case -1: // top margin
-        outy = desty - top_margin_out;
-        outh = top_margin_out;
+        outh = (top_margin_out*__sc) >> 8;
+        outy = desty - outh;
+        this_clipy-=outh;
         iny=1;
         inh=top_margin_out;
-        this_clipy-=top_margin_out;
       break;
       case 0:
         outy=desty;
-        outh=top_margin;
+        outh=(top_margin*__sc) >> 8;
         iny=1+top_margin_out;
         inh=src->bgimage_lt[1]-1;
       break;
       case 1:
-        outy=desty+top_margin;
-        outh=desth-top_margin-bottom_margin;
+        outy=desty+((top_margin*__sc)>>8);
+        outh=desty+desth-outy-((bottom_margin*__sc)>>8);
         iny=src->bgimage_lt[1]+top_margin_out;
         inh=sh-src->bgimage_rb[1]-bottom_margin_out - iny;
       break;
       case 2:
-        outy=desty+desth-bottom_margin;
-        outh=bottom_margin;
+        outh=(bottom_margin*__sc)>>8;
+        outy=desty+desth-outh;
         iny=sh - src->bgimage_rb[1] - bottom_margin_out;
         inh=src->bgimage_rb[1]-1;
       break;
       case 3:
+        outh=(bottom_margin_out*__sc)>>8;
+        clipbottom += outh;
         outy=desty+desth;
-        outh=bottom_margin_out;
         iny=sh-1-bottom_margin_out;
         inh=bottom_margin_out;
-        clipbottom += bottom_margin_out;
       break;
     }
     bool is_outer = pass<0 || pass>=3;
@@ -1575,10 +1630,10 @@ void WDL_VirtualWnd_ScaledBlitBG(LICE_IBitmap *dest,
     }
     else if (outh > 0 && inh > 0)
     {
-
       if (no_lr)
       {
-        __VirtClipBlit(clipx,this_clipy,clipright,clipbottom,dest,src->bgimage,destx,outy,
+        if (!(no_alpha_flags & (2<<16)))
+          __VirtClipBlit(clipx,this_clipy,clipright,clipbottom,dest,src->bgimage,destx,outy,
                                 destw,outh,
                              src->bgimage_lt[0]+left_margin_out,iny,
                              sw-src->bgimage_lt[0]-src->bgimage_rb[0]-left_margin_out - right_margin_out,
@@ -1587,39 +1642,42 @@ void WDL_VirtualWnd_ScaledBlitBG(LICE_IBitmap *dest,
       else
       {
         // left 
-        if (left_margin_out>0 && !no_outside)
+        if (left_margin_out>0 && !no_outside && !(no_alpha_flags & (1<<16)))
         {
-          __VirtClipBlit(clipx-left_margin_out,this_clipy,clipright,clipbottom,dest,src->bgimage,destx-left_margin_out,outy,left_margin_out,outh,
+          __VirtClipBlit(clipx-lmod,this_clipy,clipright,clipbottom,dest,src->bgimage,destx-lmod,outy,lmod,outh,
                                1,iny,left_margin_out,inh,alpha,
                                (no_alpha_flags&1) ? (mode&~LICE_BLIT_USE_ALPHA) :  mode);
         }
 
         if (!no_inside||is_outer)
         {
-          if (left_margin > 0)
-            __VirtClipBlit(clipx,this_clipy,clipright,clipbottom,dest,src->bgimage,destx,outy,left_margin,outh,
+          if (left_margin > 0 && !(no_alpha_flags & (1<<16)))
+            __VirtClipBlit(clipx,this_clipy,clipright,clipbottom,dest,src->bgimage,destx,outy,lm,outh,
                                  1+left_margin_out,iny,src->bgimage_lt[0]-1,inh,alpha,
                                  (no_alpha_flags&1) ? (mode&~LICE_BLIT_USE_ALPHA) :  mode);
 
 
           // center
-          __VirtClipBlit(clipx,this_clipy,clipright,clipbottom,dest,src->bgimage,destx+left_margin,outy,
-                                  destw-right_margin-left_margin,outh,
+          if (!(no_alpha_flags & (2<<16)))
+            __VirtClipBlit(clipx,this_clipy,clipright,clipbottom,dest,src->bgimage,destx+lm,outy,
+                               destw-rm-lm,outh,
                                src->bgimage_lt[0]+left_margin_out,iny,
                                sw-src->bgimage_lt[0]-src->bgimage_rb[0]-right_margin_out-left_margin_out,
                                inh,alpha,(no_alpha_flags&2) ? (mode&~LICE_BLIT_USE_ALPHA) :  mode);
           // right
-          if (right_margin > 0)
-            __VirtClipBlit(clipx,this_clipy,clipright,clipbottom,dest,src->bgimage,destx+destw-right_margin,outy, right_margin,outh,
+          if (right_margin > 0 && !(no_alpha_flags & (4<<16)))
+            __VirtClipBlit(clipx,this_clipy,clipright,clipbottom,dest,src->bgimage,destx+destw-rm,outy, rm,outh,
                                  sw-src->bgimage_rb[0]-right_margin_out,iny,
                                  src->bgimage_rb[0]-1,inh,alpha,(no_alpha_flags&4) ? (mode&~LICE_BLIT_USE_ALPHA) :  mode); 
         }
 
         // right outside area
-        if (right_margin_out>0 && !no_outside)
-          __VirtClipBlit(clipx,this_clipy,clipright+right_margin_out,clipbottom,dest,src->bgimage,destx+destw,outy,right_margin_out,outh,
+        if (right_margin_out>0 && !no_outside && !(no_alpha_flags & (8<<16)))
+        {
+          __VirtClipBlit(clipx,this_clipy,clipright+rmod,clipbottom,dest,src->bgimage,destx+destw,outy,rmod,outh,
             sw-right_margin_out-1,iny,
             right_margin_out,inh,alpha,(no_alpha_flags&8) ? (mode&~LICE_BLIT_USE_ALPHA) :  mode); 
+        }
 
       }
     }
@@ -1697,7 +1755,9 @@ static WNDPROC vwndDlgHost_oldProc;
 static LRESULT CALLBACK vwndDlgHost_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
   if (msg==WM_ERASEBKGND) return 1;
-  if (msg==WM_PAINT)
+  if (msg==WM_PAINT ||
+      (msg == WM_SETFOCUS && (GetWindowLong(hwnd,GWL_STYLE)&(WS_CHILD|WS_TABSTOP))==(WS_CHILD|WS_TABSTOP))
+      )
   {
     WNDPROC pc=(WNDPROC)GetWindowLongPtr(hwnd,DWLP_DLGPROC);
     if (pc)

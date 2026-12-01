@@ -48,15 +48,19 @@
   
   #if !defined(WDL_NO_POSIX_FILEREAD)
   #define WDL_POSIX_NATIVE_READ 
-   #include <sys/fcntl.h>
+   #include <fcntl.h>
+   #include <errno.h>
    #include <sys/file.h>
    #include <sys/stat.h>
-   #include <sys/errno.h>
    #include <sys/mman.h>
    #ifdef __APPLE__
       #include <sys/param.h>
       #include <sys/mount.h>
    #endif
+   extern struct stat wdl_stat_chk;
+   // if this fails on linux, use CFLAGS += -D_FILE_OFFSET_BITS=64
+   typedef char wdl_fileread_assert_failed_stat_not_64[sizeof(wdl_stat_chk.st_size)!=8 ? -1 : 1];
+   typedef char wdl_fileread_assert_failed_off_t_64[sizeof(off_t)!=8 ? -1 : 1];
   #endif
   
 #endif
@@ -111,6 +115,7 @@ public:
         else if (c <= 0xF4 && str[1] >=0x80 && str[1] <= 0xBF && str[2] >=0x80 && str[2] <= 0xBF) return TRUE;
       }
       str++;
+      if (((const char *)str-_str) >= 256) return TRUE; // long filenames get converted to wide
     }
     return FALSE;
   }
@@ -119,7 +124,7 @@ public:
 public:
   // allow_async=1 for unbuffered async, 2 for buffered async, =-1 for unbuffered sync
   // async aspect is unused on OS X, but the buffered mode affects F_NOCACHE
-  WDL_FileRead(const char *filename, int allow_async=1, int bufsize=8192, int nbufs=4, unsigned int mmap_minsize=0, unsigned int mmap_maxsize=0) : m_bufspace(4096 WDL_HEAPBUF_TRACEPARM("WDL_FileRead"))
+  WDL_FileRead(const char *filename, int allow_async=1, int bufsize=8192, int nbufs=4, unsigned int mmap_minsize=0, unsigned int mmap_maxsize=0) : m_bufspace(4096)
   {
     m_async_hashaderr=false;
     m_sync_bufmode_used=m_sync_bufmode_pos=0;
@@ -161,10 +166,11 @@ public:
       if (szreq > 1000)
       {
         WDL_TypedBuf<WCHAR> wfilename;
-        wfilename.Resize(szreq+10);
+        wfilename.Resize(szreq+20);
 
-        if (MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,filename,-1,wfilename.Get(),wfilename.GetSize()))
+        if (MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,filename,-1,wfilename.Get(),wfilename.GetSize()-10))
         {
+          correctlongpath(wfilename.Get());
           m_fh = CreateFileW(wfilename.Get(),GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,flags,NULL);
           if (m_fh == INVALID_HANDLE_VALUE && GetLastError()==ERROR_SHARING_VIOLATION)
           {
@@ -177,8 +183,9 @@ public:
       {
         WCHAR wfilename[1024];
 
-        if (MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,filename,-1,wfilename,1024))
+        if (MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,filename,-1,wfilename,1024-10))
         {
+          correctlongpath(wfilename);
           m_fh = CreateFileW(wfilename,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,flags,NULL);
           if (m_fh == INVALID_HANDLE_VALUE && GetLastError()==ERROR_SHARING_VIOLATION)
           {
@@ -204,6 +211,7 @@ public:
       DWORD h=0;
       DWORD l=GetFileSize(m_fh,&h);
       m_fsize=(((WDL_FILEREAD_POSTYPE)h)<<32)|l;
+      if (m_fsize<0 || (l == INVALID_FILE_SIZE && GetLastError() != NO_ERROR)) m_fsize=0;
 
       if (!h && l < mmap_maxsize && m_async<=0)
       {
@@ -224,8 +232,11 @@ public:
         else if (l>0)
         {
           m_mmap_totalbufmode = malloc(l);
-          DWORD sz;
-          ReadFile(m_fh,m_mmap_totalbufmode,l,&sz,NULL);
+          if (m_mmap_totalbufmode)
+          {
+            DWORD sz;
+            ReadFile(m_fh,m_mmap_totalbufmode,l,&sz,NULL);
+          }
           m_fsize_maychange=false;
         }
       }
@@ -253,7 +264,14 @@ public:
 #elif defined(WDL_POSIX_NATIVE_READ)
     m_filedes_locked=false;
     m_filedes_rdpos=0;
-    m_filedes=open(filename,O_RDONLY);
+    m_filedes=open(filename,O_RDONLY 
+        // todo: use fcntl() for platforms when O_CLOEXEC is not available (if we ever need to support them)
+        // (currently the only platform that meets this criteria is macOS w/ old SDK, but we don't use execve()
+        // there
+#ifdef O_CLOEXEC
+        | O_CLOEXEC
+#endif
+        );
     if (m_filedes>=0)
     {
       if (flock(m_filedes,LOCK_SH|LOCK_NB)>=0) // get shared lock
@@ -271,23 +289,24 @@ public:
 #endif
       m_fsize=lseek(m_filedes,0,SEEK_END);
       lseek(m_filedes,0,SEEK_SET);
+      if (m_fsize<0) m_fsize=0;
 
       if (m_fsize < mmap_maxsize)
       {
-        if (m_fsize >= mmap_minsize)
+        if (m_fsize >= mmap_minsize && m_fsize>0)
         {
-          m_mmap_view = mmap(NULL,m_fsize,PROT_READ,MAP_SHARED,m_filedes,0);
+          m_mmap_view = mmap(NULL,(size_t)m_fsize,PROT_READ,MAP_SHARED,m_filedes,0);
           if (m_mmap_view == MAP_FAILED) m_mmap_view = 0;
           else m_fsize_maychange=false;
         }
         else
         {
-          m_mmap_totalbufmode = malloc(m_fsize);
-          m_fsize = pread(m_filedes,m_mmap_totalbufmode,m_fsize,0);
+          m_mmap_totalbufmode = malloc((size_t)m_fsize);
+          if (m_mmap_totalbufmode && m_fsize>0)
+            m_fsize = pread(m_filedes,m_mmap_totalbufmode,(size_t)m_fsize,0);
           m_fsize_maychange=false;
         }
       }
-
     }
     if (!m_mmap_view && !m_mmap_totalbufmode && m_filedes>=0 && nbufs*bufsize>=WDL_UNBUF_ALIGN)
       m_bufspace.Resize(nbufs*bufsize+(WDL_UNBUF_ALIGN-1));
@@ -332,7 +351,7 @@ public:
     if (m_fh != INVALID_HANDLE_VALUE) CloseHandle(m_fh);
     m_fh=INVALID_HANDLE_VALUE;
 #elif defined(WDL_POSIX_NATIVE_READ)
-    if (m_mmap_view) munmap(m_mmap_view,m_fsize);
+    if (m_mmap_view) munmap(m_mmap_view,(size_t)m_fsize);
     m_mmap_view=0;
     if (m_filedes>=0) 
     {
@@ -355,6 +374,31 @@ public:
     return m_filedes >= 0;
 #else
     return m_fp != NULL;
+#endif
+  }
+
+  void CloseHandlesIfFullyInMemory()
+  {
+    if (!m_mmap_totalbufmode) return;
+#ifdef WDL_WIN32_NATIVE_READ
+    if (m_fh != INVALID_HANDLE_VALUE) 
+    {
+      CloseHandle(m_fh);
+      m_fh=INVALID_HANDLE_VALUE;
+    }
+#elif defined(WDL_POSIX_NATIVE_READ)
+    if (m_filedes>=0) 
+    {
+      if (m_filedes_locked) flock(m_filedes,LOCK_UN); // release shared lock
+      close(m_filedes);
+      m_filedes=-1;
+    }
+#else
+    if (m_fp) 
+    {
+      fclose(m_fp);
+      m_fp=NULL;
+    }
 #endif
   }
 
@@ -409,7 +453,6 @@ public:
 
   int AsyncRead(char *buf, int maxlen)
   {
-    char *obuf=buf;
     int lenout=0;
     if (m_file_position+maxlen > m_fsize)
     {
@@ -634,6 +677,7 @@ public:
 
   WDL_FILEREAD_POSTYPE GetSize()
   {
+    if (m_mmap_totalbufmode) return m_fsize;
 #ifdef WDL_WIN32_NATIVE_READ
     if (m_fh == INVALID_HANDLE_VALUE) return 0;
 #elif defined(WDL_POSIX_NATIVE_READ)
@@ -650,9 +694,8 @@ public:
       DWORD l=GetFileSize(m_fh,&h);
       m_fsize=(((WDL_FILEREAD_POSTYPE)h)<<32)|l;
 #elif defined(WDL_POSIX_NATIVE_READ)
-      struct stat64 st;
-      if (!fstat64(m_filedes,&st))  m_fsize = st.st_size;
-
+      struct stat st;
+      if (!fstat(m_filedes,&st))  m_fsize = st.st_size;
 #endif
     }
 
@@ -661,6 +704,7 @@ public:
 
   WDL_FILEREAD_POSTYPE GetPosition()
   {
+    if (m_mmap_totalbufmode) return m_file_position;
 #ifdef WDL_WIN32_NATIVE_READ
     if (m_fh == INVALID_HANDLE_VALUE) return -1;
 #elif defined(WDL_POSIX_NATIVE_READ)
@@ -675,13 +719,16 @@ public:
   {
     m_async_hashaderr=false;
 
-#ifdef WDL_WIN32_NATIVE_READ
-    if (m_fh == INVALID_HANDLE_VALUE) return true;
-#elif defined(WDL_POSIX_NATIVE_READ)
-    if (m_filedes<0) return true;
-#else
-    if (!m_fp) return true;
-#endif
+    if (!m_mmap_totalbufmode)
+    {
+      #ifdef WDL_WIN32_NATIVE_READ
+        if (m_fh == INVALID_HANDLE_VALUE) return true;
+      #elif defined(WDL_POSIX_NATIVE_READ)
+        if (m_filedes<0) return true;
+      #else
+        if (!m_fp) return true;
+      #endif
+    }
 
     if (m_fsize_maychange) GetSize();
 
@@ -769,6 +816,27 @@ public:
   bool m_syncrd_firstbuf;
   bool m_async_hashaderr;
 
+#ifdef _WIN32
+  static void correctlongpath(WCHAR *buf) // this also exists as wdl_utf8_correctlongpath
+  {
+    const WCHAR *insert;
+    WCHAR *wr;
+    int skip = 0;
+    if (!buf || !buf[0] || wcslen(buf) < 256) return;
+    if (buf[1] == ':') insert=L"\\\\?\\";
+    else if (buf[0] == '\\' && buf[1] == '\\') { insert = L"\\\\?\\UNC\\"; skip=2; }
+    else return;
+
+    wr = buf + wcslen(insert);
+    memmove(wr, buf + skip, (wcslen(buf+skip)+1)*2);
+    memmove(buf,insert,wcslen(insert)*2);
+    while (*wr)
+    {
+      if (*wr == '/') *wr = '\\';
+      wr++;
+    }
+  }
+#endif
 } WDL_FIXALIGN;
 
 

@@ -32,6 +32,11 @@
 #include "../ptrlist.h"
 #include "../wdlcstring.h"
 
+static bool MenuIsStringType(const MENUITEMINFO *inf)
+{
+  return inf->fType == MFT_STRING || inf->fType == MFT_RADIOCHECK;
+}
+
 HMENU__ *HMENU__::Duplicate()
 {
   HMENU__ *p = new HMENU__;
@@ -42,7 +47,7 @@ HMENU__ *HMENU__::Duplicate()
     MENUITEMINFO *inf = (MENUITEMINFO*)calloc(sizeof(MENUITEMINFO),1);
 
     *inf = *s;
-    if (inf->dwTypeData && inf->fType == MFT_STRING) inf->dwTypeData=strdup(inf->dwTypeData);
+    if (inf->dwTypeData && MenuIsStringType(inf)) inf->dwTypeData=strdup(inf->dwTypeData);
     if (inf->hSubMenu) inf->hSubMenu = inf->hSubMenu->Duplicate();
 
     p->items.Add(inf);
@@ -55,13 +60,13 @@ void HMENU__::freeMenuItem(void *p)
   MENUITEMINFO *inf = (MENUITEMINFO *)p;
   if (!inf) return;
   if (inf->hSubMenu) inf->hSubMenu->Release();
-  if (inf->fType == MFT_STRING) free(inf->dwTypeData);
+  if (MenuIsStringType(inf)) free(inf->dwTypeData);
   free(inf);
 }
 
 static MENUITEMINFO *GetMenuItemByID(HMENU menu, int id, bool searchChildren=true)
 {
-  if (!menu) return 0;
+  if (WDL_NOT_NORMALLY(!menu)) return 0;
   int x;
   for (x = 0; x < menu->items.GetSize(); x ++)
     if (menu->items.Get(x)->wID == (UINT)id) return menu->items.Get(x);
@@ -80,11 +85,11 @@ static MENUITEMINFO *GetMenuItemByID(HMENU menu, int id, bool searchChildren=tru
 
 bool SetMenuItemText(HMENU hMenu, int idx, int flag, const char *text)
 {
-  MENUITEMINFO *item = hMenu ? ((flag & MF_BYPOSITION) ? hMenu->items.Get(idx) : GetMenuItemByID(hMenu,idx)) : NULL;
+  MENUITEMINFO *item = WDL_NORMALLY(hMenu) ? ((flag & MF_BYPOSITION) ? hMenu->items.Get(idx) : GetMenuItemByID(hMenu,idx)) : NULL;
   if (!item) return false;
 
-  if (item->fType == MFT_STRING) free(item->dwTypeData);
-  item->fType = MFT_STRING;
+  if (MenuIsStringType(item)) free(item->dwTypeData);
+  else item->fType = MFT_STRING;
   item->dwTypeData=strdup(text?text:"");
   
   return true;
@@ -92,7 +97,7 @@ bool SetMenuItemText(HMENU hMenu, int idx, int flag, const char *text)
 
 bool EnableMenuItem(HMENU hMenu, int idx, int en)
 {
-  MENUITEMINFO *item = hMenu ? ((en & MF_BYPOSITION) ? hMenu->items.Get(idx) : GetMenuItemByID(hMenu,idx)) : NULL;
+  MENUITEMINFO *item = WDL_NORMALLY(hMenu) ? ((en & MF_BYPOSITION) ? hMenu->items.Get(idx) : GetMenuItemByID(hMenu,idx)) : NULL;
   if (!item) return false;
  
   int mask = MF_ENABLED|MF_DISABLED|MF_GRAYED;
@@ -104,7 +109,7 @@ bool EnableMenuItem(HMENU hMenu, int idx, int en)
 
 bool CheckMenuItem(HMENU hMenu, int idx, int chk)
 {
-  MENUITEMINFO *item = hMenu ? ((chk & MF_BYPOSITION) ? hMenu->items.Get(idx) : GetMenuItemByID(hMenu,idx)) : NULL;
+  MENUITEMINFO *item = WDL_NORMALLY(hMenu) ? ((chk & MF_BYPOSITION) ? hMenu->items.Get(idx) : GetMenuItemByID(hMenu,idx)) : NULL;
   if (!item) return false;
   
   int mask = MF_CHECKED;
@@ -123,21 +128,26 @@ void SWELL_SetCurrentMenu(HMENU hmenu)
 
 HMENU GetSubMenu(HMENU hMenu, int pos)
 {
-  MENUITEMINFO *item = hMenu ? hMenu->items.Get(pos) : NULL;
+  MENUITEMINFO *item = WDL_NORMALLY(hMenu) ? hMenu->items.Get(pos) : NULL;
   if (item) return item->hSubMenu;
   return 0;
 }
 
 int GetMenuItemCount(HMENU hMenu)
 {
-  if (hMenu) return hMenu->items.GetSize();
+  if (WDL_NORMALLY(hMenu)) return hMenu->items.GetSize();
   return 0;
 }
 
 int GetMenuItemID(HMENU hMenu, int pos)
 {
-  MENUITEMINFO *item = hMenu ? hMenu->items.Get(pos) : NULL;
-  if (!item || item->hSubMenu) return -1;
+  MENUITEMINFO *item = WDL_NORMALLY(hMenu) ? hMenu->items.Get(pos) : NULL;
+  if (!item)
+  {
+    WDL_ASSERT(pos==0); // do not assert if GetMenuItemID(0) is called on an empty menu
+    return -1;
+  }
+  if (item->hSubMenu) return -1;
   return item->wID;
 }
 
@@ -157,12 +167,12 @@ HMENU CreatePopupMenuEx(const char *title)
 
 void DestroyMenu(HMENU hMenu)
 {
-  if (hMenu) hMenu->Release();
+  if (WDL_NORMALLY(hMenu)) hMenu->Release();
 }
 
 int AddMenuItem(HMENU hMenu, int pos, const char *name, int tagid)
 {
-  if (!hMenu) return -1;
+  if (WDL_NOT_NORMALLY(!hMenu)) return -1;
   MENUITEMINFO *inf = (MENUITEMINFO*)calloc(1,sizeof(MENUITEMINFO));
   inf->wID = tagid;
   inf->fType = MFT_STRING;
@@ -173,7 +183,7 @@ int AddMenuItem(HMENU hMenu, int pos, const char *name, int tagid)
 
 bool DeleteMenu(HMENU hMenu, int idx, int flag)
 {
-  if (!hMenu) return false;
+  if (WDL_NOT_NORMALLY(!hMenu)) return false;
   if (flag&MF_BYPOSITION)
   {
     if (hMenu->items.Get(idx))
@@ -209,7 +219,7 @@ bool DeleteMenu(HMENU hMenu, int idx, int flag)
 
 BOOL SetMenuItemInfo(HMENU hMenu, int pos, BOOL byPos, MENUITEMINFO *mi)
 {
-  if (!hMenu) return 0;
+  if (WDL_NOT_NORMALLY(!hMenu)) return 0;
   MENUITEMINFO *item = byPos ? hMenu->items.Get(pos) : GetMenuItemByID(hMenu, pos, true);
   if (!item) return 0;
   
@@ -220,31 +230,40 @@ BOOL SetMenuItemInfo(HMENU hMenu, int pos, BOOL byPos, MENUITEMINFO *mi)
   } 
   if (mi->fMask & MIIM_TYPE)
   {
-    if (item->fType == MFT_STRING) free(item->dwTypeData);
-    item->dwTypeData=0;
+    const bool wasString = MenuIsStringType(item), isString = MenuIsStringType(mi);
+    if (wasString != isString)
+    {
+      if (wasString) free(item->dwTypeData);
+      item->dwTypeData=NULL;
+    }
 
-    if (mi->fType == MFT_STRING && mi->dwTypeData) item->dwTypeData = strdup( mi->dwTypeData );
-    else if (mi->fType == MFT_BITMAP) item->dwTypeData = mi->dwTypeData;
+    if (mi->fType == MFT_BITMAP) item->dwTypeData = mi->dwTypeData;
+    else if (isString && mi->dwTypeData)
+    {
+      free(item->dwTypeData);
+      item->dwTypeData = strdup(mi->dwTypeData);
+    }
     item->fType = mi->fType;
   }
 
   if (mi->fMask & MIIM_STATE) item->fState = mi->fState;
   if (mi->fMask & MIIM_ID) item->wID = mi->wID;
   if (mi->fMask & MIIM_DATA) item->dwItemData = mi->dwItemData;
+  if ((mi->fMask & MIIM_BITMAP) && mi->cbSize >= sizeof(*mi)) item->hbmpItem = mi->hbmpItem;
   
   return true;
 }
 
 BOOL GetMenuItemInfo(HMENU hMenu, int pos, BOOL byPos, MENUITEMINFO *mi)
 {
-  if (!hMenu) return 0;
+  if (WDL_NOT_NORMALLY(!hMenu)) return 0;
   MENUITEMINFO *item = byPos ? hMenu->items.Get(pos) : GetMenuItemByID(hMenu, pos, true);
   if (!item) return 0;
   
   if (mi->fMask & MIIM_TYPE)
   {
     mi->fType = item->fType;
-    if (item->fType == MFT_STRING && mi->dwTypeData && mi->cch)
+    if (MenuIsStringType(mi) && mi->dwTypeData && mi->cch)
     {
       lstrcpyn_safe(mi->dwTypeData,item->dwTypeData?item->dwTypeData:"",mi->cch);
     }
@@ -255,6 +274,7 @@ BOOL GetMenuItemInfo(HMENU hMenu, int pos, BOOL byPos, MENUITEMINFO *mi)
   if (mi->fMask & MIIM_STATE) mi->fState = item->fState;
   if (mi->fMask & MIIM_ID) mi->wID = item->wID;
   if (mi->fMask & MIIM_SUBMENU) mi->hSubMenu = item->hSubMenu;
+  if ((mi->fMask & MIIM_BITMAP) && mi->cbSize >= sizeof(*mi)) mi->hbmpItem = item->hbmpItem;
   
   return 1;
   
@@ -290,7 +310,7 @@ void SWELL_InsertMenu(HMENU menu, int pos, unsigned int flag, UINT_PTR idx, cons
 
 void InsertMenuItem(HMENU hMenu, int pos, BOOL byPos, MENUITEMINFO *mi)
 {
-  if (!hMenu) return;
+  if (WDL_NOT_NORMALLY(!hMenu)) return;
   int ni=hMenu->items.GetSize();
   
   if (!byPos) 
@@ -303,7 +323,7 @@ void InsertMenuItem(HMENU hMenu, int pos, BOOL byPos, MENUITEMINFO *mi)
   
   MENUITEMINFO *inf = (MENUITEMINFO*)calloc(sizeof(MENUITEMINFO),1);
   inf->fType = mi->fType;
-  if (mi->fType == MFT_STRING)
+  if (MenuIsStringType(inf))
   {
     inf->dwTypeData = strdup(mi->dwTypeData?mi->dwTypeData:"");
   }
@@ -318,6 +338,7 @@ void InsertMenuItem(HMENU hMenu, int pos, BOOL byPos, MENUITEMINFO *mi)
   if (mi->fMask & MIIM_STATE) inf->fState = mi->fState;
   if (mi->fMask & MIIM_DATA) inf->dwItemData = mi->dwItemData;
   if (mi->fMask & MIIM_ID) inf->wID = mi->wID;
+  if ((mi->fMask & MIIM_BITMAP) && mi->cbSize >= sizeof(*mi)) inf->hbmpItem = mi->hbmpItem;
 
   hMenu->items.Insert(pos,inf);
 }
@@ -381,44 +402,112 @@ bool swell_isOSwindowmenu(SWELL_OSWINDOW osw)
 
 int menuBarNavigate(int dir); // -1 if no menu bar active, 0 if did nothing, 1 if navigated
 HWND GetFocusIncludeMenus(void);
+static DWORD swell_menu_ignore_mousemove_from;
+
+static int submenu_text_height(HDC hdc)
+{
+  RECT r={0,};
+  return DrawText(hdc,"M",1,&r,DT_CALCRECT|DT_SINGLELINE);
+}
+
+static int submenu_item_height(const MENUITEMINFO *inf, int text_height)
+{
+  int ht;
+  if (MenuIsStringType(inf)) ht = text_height;
+  else if (inf->fType == MFT_BITMAP)
+  {
+    BITMAP bm={16,16};
+    if (inf->dwTypeData) GetObject((HBITMAP)inf->dwTypeData,sizeof(bm),&bm);
+    ht = bm.bmHeight;
+  }
+  else return SWELL_UI_SCALE(8);
+
+  BITMAP bm={0,};
+  if (inf->hbmpItem) GetObject(inf->hbmpItem,sizeof(bm),&bm);
+  return wdl_max(ht,bm.bmHeight) + SWELL_UI_SCALE(4);
+}
+
+static void submenu_invalidate_selection(HWND hwnd, int oldsel)
+{
+  HMENU__ *menu = (HMENU__*)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+  if (oldsel == menu->sel_vis) return;
+
+  HDC hdc = GetDC(hwnd);
+  const int text_height = submenu_text_height(hdc);
+  ReleaseDC(hwnd,hdc);
+  RECT r;
+  GetClientRect(hwnd,&r);
+  const int bottom = r.bottom;
+  r.bottom = SWELL_UI_SCALE(4);
+  bool invalidated = false;
+  for (int x=wdl_max((int)hwnd->m_extra[0],0); x < menu->items.GetSize() && r.bottom < bottom; x++)
+  {
+    r.top = r.bottom;
+    r.bottom += submenu_item_height(menu->items.Get(x),text_height);
+    if (x == oldsel || x == menu->sel_vis)
+    {
+      InvalidateRect(hwnd,&r,FALSE);
+      invalidated = true;
+    }
+  }
+  if (!invalidated) InvalidateRect(hwnd,NULL,FALSE);
+}
 
 static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
-  static int lcol, rcol, mcol, top_margin, separator_ht, text_ht_pad, bitmap_ht_pad, scroll_margin;
+  static int lcol, rcol, mcol, top_margin, bitmap_ht_pad, scroll_margin, item_bm_pad;
   if (!lcol)
   {
-    lcol=SWELL_UI_SCALE(24); rcol=SWELL_UI_SCALE(12); mcol=SWELL_UI_SCALE(10);
-    top_margin=SWELL_UI_SCALE(4); separator_ht=SWELL_UI_SCALE(8); 
-    text_ht_pad=SWELL_UI_SCALE(4); bitmap_ht_pad=SWELL_UI_SCALE(4);
+    lcol=SWELL_UI_SCALE(30); rcol=SWELL_UI_SCALE(18); mcol=SWELL_UI_SCALE(10);
+    top_margin=SWELL_UI_SCALE(4); bitmap_ht_pad=SWELL_UI_SCALE(4);
     scroll_margin=SWELL_UI_SCALE(10);
+    item_bm_pad = SWELL_UI_SCALE(4);
   }
   switch (uMsg)
   {
     case WM_CREATE:
       hwnd->m_classname = "__SWELL_MENU";
+      // WS_CHILD is used by menus to force override redirect
+      hwnd->m_style = WS_CHILD;
       m_trackingMenus.Add(hwnd);
       SetWindowLongPtr(hwnd,GWLP_USERDATA,lParam);
 
       if (m_trackingPar && !(m_trackingFlags&TPM_NONOTIFY))
+      {
+        hwnd->Retain();
         SendMessage(m_trackingPar,WM_INITMENUPOPUP,(WPARAM)lParam,0);
+        if (hwnd->m_hashaddestroy)
+        {
+          hwnd->Release();
+          return 0;
+        }
+        hwnd->Release();
+      }
 
       {
         HDC hdc = GetDC(hwnd);
+        const int text_height = submenu_text_height(hdc);
         HMENU__ *menu = (HMENU__*)lParam;
         int ht = 0, wid=SWELL_UI_SCALE(100),wid2=0;
         int x;
         for (x=0; x < menu->items.GetSize(); x++)
         {
           MENUITEMINFO *inf = menu->items.Get(x);
-          if (inf->fType == MFT_STRING)
+          ht += submenu_item_height(inf,text_height);
+          BITMAP bm2={0,};
+          if (inf->hbmpItem)
+            GetObject(inf->hbmpItem,sizeof(bm2),&bm2);
+
+          if (MenuIsStringType(inf))
           {
             RECT r={0,};
             const char *str = inf->dwTypeData;
             if (!str || !*str) str="XXXXX";
             const char *pt2 = strstr(str,"\t");
             DrawText(hdc,str,pt2 ? (int)(pt2-str) : -1,&r,DT_CALCRECT|DT_SINGLELINE);
+            if (bm2.bmWidth) r.right += bm2.bmWidth + item_bm_pad;
+
             if (r.right > wid) wid=r.right;
-            ht += r.bottom + text_ht_pad;
 
             if (pt2)
             { 
@@ -431,32 +520,27 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
           {
             BITMAP bm={16,16};
             if (inf->dwTypeData) GetObject((HBITMAP)inf->dwTypeData,sizeof(bm),&bm);
+            if (bm2.bmWidth) bm.bmWidth += bm2.bmWidth + item_bm_pad;
             if (bm.bmWidth > wid) wid = bm.bmWidth;
-
-            ht += bm.bmHeight + bitmap_ht_pad;
-          }
-          else
-          {
-            // treat as separator
-            ht += separator_ht;
           }
         }
         wid+=lcol+rcol + (wid2?wid2+mcol:0);
         ReleaseDC(hwnd,hdc);
 
-        RECT tr={m_trackingPt.x,m_trackingPt.y,
-                 m_trackingPt.x+wid+SWELL_UI_SCALE(4),m_trackingPt.y+ht+top_margin * 2}, vp;
-        SWELL_GetViewPort(&vp,&tr,true);
+        const RECT ref={m_trackingPt.x, m_trackingPt.y, m_trackingPt.x, m_trackingPt.y };
+        RECT vp, tr={m_trackingPt.x,m_trackingPt.y, m_trackingPt.x+wid+SWELL_UI_SCALE(4),m_trackingPt.y+ht+top_margin * 2};
+        SWELL_GetViewPort(&vp,&ref,true);
         vp.bottom -= 8;
  
         if (g_trackpopup_yroot.bottom > g_trackpopup_yroot.top &&
             g_trackpopup_yroot.bottom > vp.top && 
             g_trackpopup_yroot.top < vp.bottom)
         {
-          if (vp.bottom - g_trackpopup_yroot.bottom < g_trackpopup_yroot.top - vp.top)
+          const int req_h = ht*9/8+32;
+          if (vp.bottom - g_trackpopup_yroot.bottom < req_h && g_trackpopup_yroot.top - vp.top >= req_h)
+          {
             vp.bottom = g_trackpopup_yroot.top;
-          else
-            vp.top = g_trackpopup_yroot.bottom;
+          }
         }
 
         if (tr.bottom > vp.bottom) { tr.top += vp.bottom-tr.bottom; tr.bottom=vp.bottom; }
@@ -481,10 +565,11 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         SetWindowPos(hwnd,NULL,tr.left,tr.top,tr.right-tr.left,tr.bottom-tr.top,SWP_NOZORDER);
 
         hwnd->m_extra[0] = 0; // Y scroll offset
-        hwnd->m_extra[1] = 0; // &1=allow scroll flag (set from paint), &2=force scroll down (if sel_vis is offscreen positive)
+        hwnd->m_extra[1] = 0; // is currently autoscrolling to sel_vis
+        hwnd->m_extra[2] = 0; // remaining items out of view, if any
+        hwnd->m_extra[3] = 0;
       }
 
-      SetWindowLong(hwnd,GWL_STYLE,GetWindowLong(hwnd,GWL_STYLE)&~WS_CAPTION);
       ShowWindow(hwnd,SW_SHOW);
       SetFocus(hwnd);
       SetTimer(hwnd,1,100,NULL);
@@ -497,68 +582,62 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         {
           RECT cr;
           GetClientRect(hwnd,&cr);
-          HBRUSH br=CreateSolidBrush(g_swell_ctheme.menu_bg);
+          HBRUSH br = CreateSolidBrush(g_swell_ctheme.menu_bg);
           HBRUSH br2 = CreateSolidBrushAlpha(g_swell_ctheme.menu_scroll,0.5f);
           HBRUSH br3 = CreateSolidBrush(g_swell_ctheme.menu_scroll_arrow);
           HBRUSH br_submenu_arrow = CreateSolidBrush(g_swell_ctheme.menu_submenu_arrow);
-          HPEN pen=CreatePen(PS_SOLID,0,g_swell_ctheme.menu_shadow);
-          HPEN pen2=CreatePen(PS_SOLID,0,g_swell_ctheme.menu_hilight);
+          HBRUSH br_submenu_arrow_sel = CreateSolidBrush(g_swell_ctheme.menu_submenu_arrow_sel);
+          HPEN pen = CreatePen(PS_SOLID,0,g_swell_ctheme.menu_shadow);
+          HPEN pen2 = CreatePen(PS_SOLID,0,g_swell_ctheme.menu_hilight);
           HGDIOBJ oldbr = SelectObject(ps.hdc,br);
           HGDIOBJ oldpen = SelectObject(ps.hdc,pen2);
           Rectangle(ps.hdc,cr.left,cr.top,cr.right,cr.bottom);
           SetBkMode(ps.hdc,TRANSPARENT);
           HMENU__ *menu = (HMENU__*)GetWindowLongPtr(hwnd,GWLP_USERDATA);
-          int x;
           int ypos = top_margin;
+          const int text_height = submenu_text_height(ps.hdc);
 
-          MoveToEx(ps.hdc,cr.left+lcol-SWELL_UI_SCALE(4),cr.top,NULL);
-          LineTo(ps.hdc,cr.left+lcol-SWELL_UI_SCALE(4),cr.bottom);
-          SelectObject(ps.hdc,pen);
-          MoveToEx(ps.hdc,cr.left+lcol-SWELL_UI_SCALE(5),cr.top,NULL);
-          LineTo(ps.hdc,cr.left+lcol-SWELL_UI_SCALE(5),cr.bottom);
-
-          hwnd->m_extra[1]=0;
-          for (x=wdl_max(hwnd->m_extra[0],0); x < (menu->items.GetSize()); x++)
+          int extra_left = 0;
+          bool want_autoscroll_down = false;
+          const int ni = menu->items.GetSize();
+          int x;
+          for (x=wdl_max((int)hwnd->m_extra[0],0); x < ni; x++)
           {
             if (ypos >= cr.bottom)
             {
-              hwnd->m_extra[1] = 1; // allow scrolling down
+              extra_left = ni-x;
               break;
             }
             MENUITEMINFO *inf = menu->items.Get(x);
+            if (WDL_NOT_NORMALLY(!inf)) break;
+
             RECT r={lcol,ypos,cr.right, };
-            bool dis = !!(inf->fState & MF_GRAYED);
-            BITMAP bm={16,16};
-
-            if (inf->fType == MFT_STRING)
+            ypos += submenu_item_height(inf,text_height);
+            r.bottom = ypos;
+            if ((r.top+ypos)/2 > cr.bottom) extra_left = ni-x;
+            if (ypos > cr.bottom && x == menu->sel_vis)
             {
-              const char *str = inf->dwTypeData;
-              if (!str || !*str) str="XXXXX";
-              RECT mr={0,};
-              DrawText(ps.hdc,str,-1,&mr,DT_CALCRECT|DT_SINGLELINE);
-
-              ypos += mr.bottom + text_ht_pad;
-              r.bottom = ypos;
+              want_autoscroll_down = true;
+              extra_left = ni-x;
             }
-            else if (inf->fType == MFT_BITMAP)
+            if (r.bottom <= ps.rcPaint.top || r.top >= ps.rcPaint.bottom) continue;
+
+            bool dis = !!(inf->fState & MF_GRAYED);
+            BITMAP bm={16,16}, bm2={0,};
+            if (inf->hbmpItem)
+              GetObject(inf->hbmpItem,sizeof(bm2),&bm2);
+            if (inf->fType == MFT_BITMAP)
             {
               if (inf->dwTypeData) GetObject((HBITMAP)inf->dwTypeData,sizeof(bm),&bm);
-
-              ypos += bm.bmHeight + bitmap_ht_pad;
-              r.bottom = ypos;
-
             }
-            else
-            {
-              dis=true;
-              ypos += separator_ht;
-              r.bottom = ypos;
-            }
+            else if (!MenuIsStringType(inf)) dis=true;
 
             if (x == menu->sel_vis && !dis)
             {
               HBRUSH brs=CreateSolidBrush(g_swell_ctheme.menu_bg_sel);
               RECT r2=r;
+              r2.left = cr.left + 1;
+              r2.right = r2.right - 1;
               FillRect(ps.hdc,&r2,brs);
               DeleteObject(brs);
               SetTextColor(ps.hdc,g_swell_ctheme.menu_text_sel);
@@ -570,7 +649,16 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
                  g_swell_ctheme.menu_text);
             }
 
-            if (inf->fType == MFT_STRING)
+            if (bm2.bmWidth)
+            {
+              RECT tr = r;
+              tr.right = tr.left + bm2.bmWidth;
+              DrawImageInRect(ps.hdc,inf->hbmpItem,&tr);
+
+              r.left += bm2.bmWidth + item_bm_pad;
+            }
+
+            if (MenuIsStringType(inf))
             {
               const char *str = inf->dwTypeData;
               if (!str) str="";
@@ -600,18 +688,19 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             else 
             {
               SelectObject(ps.hdc,pen2);
-              int y = r.top/2+r.bottom/2, right = r.right-rcol*3/2;
-              MoveToEx(ps.hdc,r.left,y,NULL);
+              int margin = rcol / 2;
+              int y = r.top/2+r.bottom/2, left = cr.left+margin, right = r.right-margin;
+              MoveToEx(ps.hdc,left,y,NULL);
               LineTo(ps.hdc,right,y);
               SelectObject(ps.hdc,pen);
 
               y++;
-              MoveToEx(ps.hdc,r.left,y,NULL);
+              MoveToEx(ps.hdc,left,y,NULL);
               LineTo(ps.hdc,right,y);
             }
             if (inf->hSubMenu) 
             {
-               const int sz = (r.bottom-r.top)/4, xp = r.right - sz*2, yp = (r.top + r.bottom)/2;
+               const int sz = (r.bottom-r.top)/5, xp = r.right - rcol/2 - sz, yp = (r.top + r.bottom)/2;
 
                POINT pts[3] = {
                  {xp, yp-sz},
@@ -619,25 +708,59 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
                  {xp + sz,yp}
                };
                HGDIOBJ oldPen = SelectObject(ps.hdc,GetStockObject(NULL_PEN));
-               SelectObject(ps.hdc,br_submenu_arrow);
+
+               if (x == menu->sel_vis && !dis)
+                 SelectObject(ps.hdc,br_submenu_arrow_sel);
+               else
+                 SelectObject(ps.hdc,br_submenu_arrow);
+
                Polygon(ps.hdc,pts,3);
 
                SelectObject(ps.hdc,oldPen);
+
+
             }
             if (inf->fState&MF_CHECKED)
             {
-               SetTextColor(ps.hdc,
-                 dis ? g_swell_ctheme.menu_text_disabled : 
-                 g_swell_ctheme.menu_text);
-               RECT r2=r; r2.left = 0; r2.right=lcol;
-               DrawText(ps.hdc,"X",-1,&r2,DT_VCENTER|DT_CENTER|DT_SINGLELINE);
-            }
-            if ((r.top+ypos)/2 > cr.bottom)
-            {
-              hwnd->m_extra[1] = 1; // allow scrolling down if last item was halfway off
+              int col;
+              if (x == menu->sel_vis && !dis)
+                col = g_swell_ctheme.menu_text_sel;
+              else
+                col = dis ? g_swell_ctheme.menu_text_disabled : g_swell_ctheme.menu_text;
+
+              HPEN tpen = CreatePen(PS_SOLID,0, col);
+              HBRUSH tbr = CreateSolidBrush(col);
+              HGDIOBJ oldBrush = SelectObject(ps.hdc,tbr);
+              HGDIOBJ oldPen = SelectObject(ps.hdc,tpen);
+              const int sz = (wdl_min(lcol, r.bottom-r.top) - SWELL_UI_SCALE(10));
+              const int xo = SWELL_UI_SCALE(4), yo = (r.bottom+r.top)/2 - sz/2;
+              if (inf->fType&MFT_RADIOCHECK)
+              {
+                Ellipse(ps.hdc, xo, yo, xo+sz, yo+sz);
+              }
+              else
+              {
+                static const unsigned char coords[12] = { 0, 76, 12, 64, 40, 92, 40, 118, 116, 16, 128, 28, };
+                for (int pass=0;pass<2;pass++)
+                {
+                  POINT pts[4];
+                  for (int i=0;i<4; i ++)
+                  {
+                    pts[i].x = lcol/2 + sz * ((int)coords[i*2+pass*4] - 64) / 128;
+                    pts[i].y = (r.bottom+r.top)/2 + sz * ((int)coords[i*2+pass*4+1] - 64) / 128;
+                  }
+                  Polygon(ps.hdc,pts,4);
+                }
+              }
+
+              SelectObject(ps.hdc,oldPen);
+              SelectObject(ps.hdc,oldBrush);
+              DeleteObject(tpen);
+              DeleteObject(tbr);
             }
           }
-          if (x <= menu->sel_vis) hwnd->m_extra[1]|=2;
+          hwnd->m_extra[1] = want_autoscroll_down || x <= menu->sel_vis;
+          hwnd->m_extra[2] = extra_left;
 
 
           // lower scroll indicator
@@ -647,7 +770,7 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
           POINT pts[3];
           const int smm = SWELL_UI_SCALE(2);
           const int smh = scroll_margin-smm*2;
-          if (hwnd->m_extra[1]&1)
+          if (extra_left>0)
           {
             RECT fr = {cr.left, cr.bottom-scroll_margin, cr.right,cr.bottom};
             FillRect(ps.hdc,&fr,br2);
@@ -674,6 +797,7 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
           DeleteObject(br2);
           DeleteObject(br3);
           DeleteObject(br_submenu_arrow);
+          DeleteObject(br_submenu_arrow_sel);
           DeleteObject(pen);
           DeleteObject(pen2);
           EndPaint(hwnd,&ps); 
@@ -707,15 +831,23 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         POINT curM;
         GetCursorPos(&curM);
         const bool xmatch = (curM.x >= tr.left && curM.x < tr.right);
-        if (xmatch || (hwnd->m_extra[1]&3)==3)
+        if (xmatch || (hwnd->m_extra[1] && hwnd->m_extra[2]))
         {
           HMENU__ *menu = (HMENU__*)GetWindowLongPtr(hwnd,GWLP_USERDATA);
           int xFirst = wdl_max(hwnd->m_extra[0],0);
           const bool ymatch = curM.y >= tr.bottom-scroll_margin && curM.y < tr.bottom+scroll_margin;
-          if ((hwnd->m_extra[1]&1) && ((hwnd->m_extra[1]&2) || ymatch))
+          if (hwnd->m_extra[2] && (hwnd->m_extra[1] || ymatch))
           {
-            hwnd->m_extra[0]=++xFirst;
-            hwnd->m_extra[1]=0;
+            if (hwnd->m_extra[1] && menu->sel_vis > 0)
+            {
+              const int li = menu->items.GetSize() - (int)hwnd->m_extra[2];
+              const int incr = (menu->sel_vis - li)/2 + 2;
+              xFirst += wdl_max(incr,1);
+            }
+            else
+              xFirst++;
+            hwnd->m_extra[0]=xFirst;
+            hwnd->m_extra[1]=hwnd->m_extra[2]=0;
             if (ymatch) menu->sel_vis=-1;
             InvalidateRect(hwnd,NULL,FALSE);
           }
@@ -727,10 +859,61 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
           }
         }
       }
+      else if (wParam == 5)
+      {
+        KillTimer(hwnd,5);
+
+        RECT r;
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd,&pt);
+        GetClientRect(hwnd,&r);
+        if (PtInRect(&r,pt))
+          SendMessage(hwnd,WM_USER+100,4,pt.y);
+      }
     break;
     case WM_KEYUP:
     return 1;
+    case WM_MOUSEWHEEL:
+      {
+        RECT tr;
+        GetWindowRect(hwnd,&tr);
+
+        POINT curM;
+        GetCursorPos(&curM);
+        const bool xmatch = (curM.x >= tr.left && curM.x < tr.right);
+        const bool ymatch = curM.y >= tr.bottom-scroll_margin && curM.y < tr.bottom+scroll_margin;
+        if (!xmatch || !ymatch) // if mouse is over scroll area, ignore
+        {
+          hwnd->m_extra[3] += (short)HIWORD(wParam);
+          int amt = (int) (hwnd->m_extra[3] / -40);
+          hwnd->m_extra[3] %= 40;
+          const int xFirst = wdl_max(hwnd->m_extra[0],0);
+          if (amt > hwnd->m_extra[2]) amt = (int) hwnd->m_extra[2];
+          if (amt < 0 ? xFirst > 0 : amt > 0)
+          {
+            hwnd->m_extra[0]=wdl_max(xFirst+amt,0);
+            if (amt>0)
+            {
+              hwnd->m_extra[2] -= amt;
+              if (hwnd->m_extra[2]<0) hwnd->m_extra[2]=0;
+            }
+            HMENU__ *menu = (HMENU__*)GetWindowLongPtr(hwnd,GWLP_USERDATA);
+            menu->sel_vis=-1; // clear selection
+            InvalidateRect(hwnd,NULL,FALSE);
+          }
+        }
+      }
+    return 1;
+
     case WM_KEYDOWN:
+
+      if (wParam >= VK_SPACE && wParam < 0x80)
+      {
+        // ignore mousemoves immediately after most keys
+        swell_menu_ignore_mousemove_from = GetTickCount();
+      }
+
       if (wParam == VK_ESCAPE || wParam == VK_LEFT)
       {
         HWND l = m_trackingMenus.Get(m_trackingMenus.Find(hwnd)-1);
@@ -858,7 +1041,7 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         for(int x=0;x<n+n;x++)
         {
           MENUITEMINFO *inf = menu->items.Get(offs);
-          if (inf->fType == MFT_STRING && 
+          if (MenuIsStringType(inf) && 
               !(inf->fState & MF_GRAYED) &&
               inf->dwTypeData)
           {
@@ -883,7 +1066,7 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
               }
             }
 
-            if (*p > 0 && (WPARAM)toupper(*p) == wParam)
+            if (*p > 0 && (WPARAM)toupper_safe(*p) == wParam)
             {
               if (!matchcnt++)
               {
@@ -918,6 +1101,7 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
 
         int ht = top_margin;
         HDC hdc=GetDC(hwnd);
+        const int text_height = submenu_text_height(hdc);
         if (wParam > 1) which = -1;
         else item_ypos = 0;
         for (int x=wdl_max(hwnd->m_extra[0],0); x < (menu->items.GetSize()); x++)
@@ -925,25 +1109,7 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
           if (wParam == 1 && which == x) { item_ypos = ht; break; }
           MENUITEMINFO *inf = menu->items.Get(x);
           int lastht = ht;
-          if (inf->fType == MFT_STRING)
-          {
-            RECT r={0,};
-            const char *str = inf->dwTypeData;
-            if (!str || !*str) str="XXXXX";
-            const char *pt2 = strstr(str,"\t");
-            DrawText(hdc,str,pt2 ? (int)(pt2-str) : -1,&r,DT_CALCRECT|DT_SINGLELINE);
-            ht += r.bottom + text_ht_pad;
-          }
-          else if (inf->fType == MFT_BITMAP)
-          {
-            BITMAP bm={16,16};
-            if (inf->dwTypeData) GetObject((HBITMAP)inf->dwTypeData,sizeof(bm),&bm);
-            ht += bm.bmHeight + bitmap_ht_pad;
-          }
-          else
-          {
-            ht += separator_ht;
-          }
+          ht += submenu_item_height(inf,text_height);
           if (wParam > 1 && item_ypos < ht) 
           { 
             item_ypos = lastht; 
@@ -961,12 +1127,25 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
           }
         }
         ReleaseDC(hwnd,hdc);
-        if (wParam == 3 || wParam == 4)
+        if (wParam == 4)
         {
           MENUITEMINFO *inf = menu->items.Get(which);
-          HWND next = m_trackingMenus.Get(m_trackingMenus.Find(hwnd)+1);
-          if (next && inf && (!inf->hSubMenu || (LPARAM)inf->hSubMenu != GetWindowLongPtr(next,GWLP_USERDATA))) DestroyWindow(next); 
+          if (inf)
+          {
+            HWND next = m_trackingMenus.Get(m_trackingMenus.Find(hwnd)+1);
+            if (next && (!inf->hSubMenu || (LPARAM)inf->hSubMenu != GetWindowLongPtr(next,GWLP_USERDATA)))
+              DestroyWindow(next);
+          }
           menu->sel_vis = which;
+          return 0;
+        }
+        if (wParam == 3)
+        {
+          if (menu->sel_vis != which)
+          {
+            SetTimer(hwnd,5,300,NULL);
+            menu->sel_vis = which;
+          }
           return 0;
         }
 
@@ -996,9 +1175,9 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
 
             RECT r;
             GetClientRect(hwnd,&r);
-            m_trackingPt.x=r.right - SWELL_UI_SCALE(3);
+            m_trackingPt.x=r.right;
             m_trackingPt.y=item_ypos;
-            m_trackingPt2.x=r.left + lcol/4;
+            m_trackingPt2.x=r.left;
             m_trackingPt2.y=item_ypos;
             ClientToScreen(hwnd,&m_trackingPt);
             ClientToScreen(hwnd,&m_trackingPt2);
@@ -1012,6 +1191,8 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
     return 0;
     case WM_MOUSEMOVE:
       {
+        if ((GetTickCount() - swell_menu_ignore_mousemove_from)<200) return 0;
+
         if (swell_delegate_menu_message(hwnd, lParam,uMsg, false))
           return 0;
 
@@ -1019,13 +1200,47 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         GetClientRect(hwnd,&r);
         HMENU__ *menu = (HMENU__*)GetWindowLongPtr(hwnd,GWLP_USERDATA);
         const int oldsel = menu->sel_vis;
-        if (GET_X_LPARAM(lParam)>=r.left && GET_X_LPARAM(lParam)<r.right)
+        if (GET_X_LPARAM(lParam)>=r.left &&
+            GET_X_LPARAM(lParam)<r.right &&
+            GET_Y_LPARAM(lParam)>top_margin
+            )
         {
-          int mode = 4;//GET_X_LPARAM(lParam) >= r.right - rcol*2 ? 4 : 3;
+          int a = m_trackingMenus.Find(hwnd);
+          if (a>=0)
+          {
+            // step back through and make sure each menu has the correct item selected
+            HMENU__ *m = menu;
+            while (--a>=0)
+            {
+              HWND h = m_trackingMenus.Get(a);
+              if (WDL_NOT_NORMALLY(!h)) break;
+              HMENU__ *m2 = (HMENU__*)GetWindowLongPtr(h,GWLP_USERDATA);
+              if (WDL_NOT_NORMALLY(!m2)) break;
+
+              MENUITEMINFO *s = m2->items.Get(m2->sel_vis);
+              if (!s || s->hSubMenu != m)
+              {
+                // find m in menu, select, invalidate
+                for (int x = 0; x < m2->items.GetSize(); x ++)
+                {
+                  s = m2->items.Get(x);
+                  if (s && s->hSubMenu == m)
+                  {
+                    const int old = m2->sel_vis;
+                    m2->sel_vis = x;
+                    submenu_invalidate_selection(h,old);
+                    break;
+                  }
+                }
+              }
+              m = m2;
+            }
+          }
+          int mode = 3; // 4 was old-style super-fast menus
           SendMessage(hwnd,WM_USER+100,mode,GET_Y_LPARAM(lParam));
         }
         else menu->sel_vis = -1;
-        if (oldsel != menu->sel_vis) InvalidateRect(hwnd,NULL,FALSE);
+        submenu_invalidate_selection(hwnd,oldsel);
       }
     return 0;
     case WM_LBUTTONUP:
@@ -1036,7 +1251,10 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
 
         RECT r;
         GetClientRect(hwnd,&r);
-        if (GET_X_LPARAM(lParam)>=r.left && GET_X_LPARAM(lParam)<r.right)
+        if (GET_X_LPARAM(lParam)>=r.left &&
+            GET_X_LPARAM(lParam)<r.right &&
+            GET_Y_LPARAM(lParam)>top_margin
+            )
         {
           SendMessage(hwnd,WM_USER+100,2,GET_Y_LPARAM(lParam));
           return 0;
@@ -1048,14 +1266,24 @@ static LRESULT WINAPI submenuWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
   return DefWindowProc(hwnd,uMsg,wParam,lParam);
 }
 
-void DestroyPopupMenus()
+bool PopupMenuIsActive(void)
 {
-  if (m_trackingMenus.GetSize()) DestroyWindow(m_trackingMenus.Get(0));
+  return m_trackingMenus.GetSize()>0;
 }
+
+bool DestroyPopupMenus()
+{
+  if (!m_trackingMenus.GetSize()) return false;
+  DestroyWindow(m_trackingMenus.Get(0));
+  return true;
+}
+
+SWELL_OSWINDOW swell_ignore_focus_oswindow;
+DWORD swell_ignore_focus_oswindow_until;
 
 int TrackPopupMenu(HMENU hMenu, int flags, int xpos, int ypos, int resvd, HWND hwnd, const RECT *r)
 {
-  if (!hMenu || m_trackingMenus.GetSize()) return 0;
+  if (WDL_NOT_NORMALLY(!hMenu) || m_trackingMenus.GetSize()) return 0;
 
   ReleaseCapture();
 
@@ -1073,14 +1301,25 @@ int TrackPopupMenu(HMENU hMenu, int flags, int xpos, int ypos, int resvd, HWND h
 //  HWND oldFoc = GetFocus();
  // bool oldFoc_child = oldFoc && (IsChild(hwnd,oldFoc) || oldFoc == hwnd || oldFoc==GetParent(hwnd));
 
-  if (hwnd) hwnd->Retain();
+  if (hwnd) 
+  {
+    hwnd->Retain();
+    swell_ignore_focus_oswindow = hwnd->m_oswindow;
+    swell_ignore_focus_oswindow_until = GetTickCount()+500;
+  }
 
-  hMenu->sel_vis=-1;
+
+  if (r && r->left == (1<<30) && r->top == (1<<30) && !r->right)
+    hMenu->sel_vis = r->bottom;
+  else
+    hMenu->sel_vis=-1;
+
+  if (!resvd || resvd == 0xbeee) swell_menu_ignore_mousemove_from = GetTickCount();
+
   HWND hh=new HWND__(NULL,0,NULL,"menu",false,submenuWndProc,NULL, hwnd);
 
-  submenuWndProc(hh,WM_CREATE,0,(LPARAM)hMenu);
-
   SetProp(hh,"SWELL_MenuOwner",(HANDLE)hwnd);
+  submenuWndProc(hh,WM_CREATE,0,(LPARAM)hMenu);
 
   while (m_trackingRet<0 && m_trackingMenus.GetSize())
   {
@@ -1098,16 +1337,24 @@ int TrackPopupMenu(HMENU hMenu, int flags, int xpos, int ypos, int resvd, HWND h
     x--;
   }
 
+  const int ret = m_trackingRet;
+  ReleaseCapture();
+
 //  if (oldFoc_child) SetFocus(oldFoc);
 
-  if (!(flags&TPM_NONOTIFY) && m_trackingRet>0) 
-    SendMessage(hwnd,WM_COMMAND,m_trackingRet,0);
+  if (!(flags&TPM_RETURNCMD) && ret>0)
+    SendMessage(hwnd,WM_COMMAND,ret,0);
   
   if (hwnd) hwnd->Release();
 
+  swell_ignore_focus_oswindow = NULL;
   hMenu->Release();
 
-  return m_trackingRet>0?m_trackingRet:0;
+  m_trackingPar = NULL;
+
+  if (flags & TPM_RETURNCMD) return ret>0?ret:0;
+
+  return (resvd|1)!=0xbeef || ret>0;
 }
 
 
@@ -1151,13 +1398,13 @@ HMENU SWELL_LoadMenu(SWELL_MenuResourceIndex *head, const char *resid)
 
 HMENU SWELL_DuplicateMenu(HMENU menu)
 {
-  if (!menu) return 0;
+  if (WDL_NOT_NORMALLY(!menu)) return 0;
   return menu->Duplicate();
 }
 
 BOOL  SetMenu(HWND hwnd, HMENU menu)
 {
-  if (!hwnd) return 0;
+  if (WDL_NOT_NORMALLY(!hwnd)) return 0;
   HMENU oldmenu = hwnd->m_menu;
 
   hwnd->m_menu = menu;
@@ -1182,13 +1429,13 @@ BOOL  SetMenu(HWND hwnd, HMENU menu)
 
 HMENU GetMenu(HWND hwnd)
 {
-  if (!hwnd) return 0;
+  if (WDL_NOT_NORMALLY(!hwnd)) return 0;
   return hwnd->m_menu;
 }
 
 void DrawMenuBar(HWND hwnd)
 {
-  if (hwnd && hwnd->m_menu)
+  if (WDL_NORMALLY(hwnd) && hwnd->m_menu)
   {
     RECT r;
     GetClientRect(hwnd,&r);

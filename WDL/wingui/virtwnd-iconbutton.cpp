@@ -28,9 +28,7 @@
 #include "../lice/lice.h"
 
 #ifdef _WIN32
-#define WDL_WIN32_UTF8_IMPL static
-#define WDL_WIN32_UTF8_NO_UI_IMPL
-#include "../win32_utf8.c"
+#include "../win32_utf8.h"
 #endif
 
 WDL_VirtualIconButton::WDL_VirtualIconButton()
@@ -79,12 +77,12 @@ void WDL_VirtualIconButton::SetTextLabel(const char *text, int align, LICE_IFont
   if (!m_iconCfg || m_forcetext) RequestRedraw(NULL); 
 } 
 
-void WDL_VirtualIconButton::SetCheckState(char state)
+void WDL_VirtualIconButton::SetCheckState(char state, bool redraw)
 {
   if (state != m_checkstate)
   {
     m_checkstate=state;
-    RequestRedraw(NULL);
+    if (redraw) RequestRedraw(NULL);
   }
 }
 
@@ -170,18 +168,16 @@ void WDL_VirtualIconButton::OnPaintOver(LICE_IBitmap *drawbm, int origin_x, int 
 
       if (m_iconCfg->image_ltrb_used.flags&2) // use main image's stretch areas (outer areas become unstretched)
       {
-        WDL_VirtualWnd_BGCfg cfg={0,};
-        LICE_SubBitmap sb(m_iconCfg->olimage,sx,sy,w,h);
-        cfg.bgimage = &sb;
-        cfg.bgimage_lt[0] = m_iconCfg->image_ltrb_main[0]+1; // image_ltrb_main expects 1-based number
-        cfg.bgimage_lt[1] = m_iconCfg->image_ltrb_main[1]+1;
-        cfg.bgimage_rb[0] = m_iconCfg->image_ltrb_main[2]+1;
-        cfg.bgimage_rb[1] = m_iconCfg->image_ltrb_main[3]+1;
-        cfg.bgimage_lt_out[0] = m_iconCfg->image_ltrb_ol[0]+1;
-        cfg.bgimage_lt_out[1] = m_iconCfg->image_ltrb_ol[1]+1;
-        cfg.bgimage_rb_out[0] = m_iconCfg->image_ltrb_ol[2]+1;
-        cfg.bgimage_rb_out[1] = m_iconCfg->image_ltrb_ol[3]+1;
-        cfg.bgimage_noalphaflags=0;
+        // does not handle the case where main image has stretch but overlay doesn't, but who uses overlay that way?
+        LICE_SubBitmap sb(m_iconCfg->olimage,sx-1,sy-1,w+2,h+2);
+        WDL_VirtualWnd_BGCfg cfg = {
+          &sb,
+          { m_iconCfg->image_ltrb_main[0]+1, m_iconCfg->image_ltrb_main[1]+1 }, // image_ltrb_main is 0-based
+          { m_iconCfg->image_ltrb_main[2]+1, m_iconCfg->image_ltrb_main[3]+1 },
+          { m_iconCfg->image_ltrb_ol[0]+1, m_iconCfg->image_ltrb_ol[1]+1 },
+          { m_iconCfg->image_ltrb_ol[2]+1, m_iconCfg->image_ltrb_ol[3]+1 },
+          0
+        };
 
         RECT r=m_position,r2;
         ScaleRect(&r,rscale);
@@ -243,14 +239,15 @@ void WDL_VirtualIconButton::OnPaint(LICE_IBitmap *drawbm, int origin_x, int orig
 
       if (m_iconCfg->image_ltrb_used.flags&2)
       {
-        WDL_VirtualWnd_BGCfg cfg={0,};
-        LICE_SubBitmap sb(m_iconCfg->image,sx+1,sy+1,w,h-2);
-        cfg.bgimage = &sb;
-        cfg.bgimage_lt[0] = m_iconCfg->image_ltrb_main[0]+1; // image_ltrb_main expects 1-based number
-        cfg.bgimage_lt[1] = m_iconCfg->image_ltrb_main[1]+1;
-        cfg.bgimage_rb[0] = m_iconCfg->image_ltrb_main[2]+1;
-        cfg.bgimage_rb[1] = m_iconCfg->image_ltrb_main[3]+1;
-        cfg.bgimage_noalphaflags=0;
+        LICE_SubBitmap sb(m_iconCfg->image,sx,sy,w+2,h);
+        WDL_VirtualWnd_BGCfg cfg = {
+          &sb,
+          { m_iconCfg->image_ltrb_main[0]+1, m_iconCfg->image_ltrb_main[1]+1 }, // image_ltrb_main is 0-based
+          { m_iconCfg->image_ltrb_main[2]+1, m_iconCfg->image_ltrb_main[3]+1 },
+          { 1,1 },
+          { 1,1 },
+          0
+        };
 
         WDL_VirtualWnd_ScaledBlitBG(drawbm,&cfg,
           r.left+origin_x,r.top+origin_y,r.right-r.left,r.bottom-r.top,
@@ -299,19 +296,17 @@ void WDL_VirtualIconButton::OnPaint(LICE_IBitmap *drawbm, int origin_x, int orig
     }
     if (m_iconCfg && m_iconCfg->image)
     {
-      int sz=16,sz2=16;
-      WDL_STYLE_ScaleImageCoords(&sz,&sz2);
-
-      //if (m_position.right-m_position.left > 24) sz=m_position.right-m_position.left-8;
+      const int rscale2 = drawbm ? drawbm->Extended(LICE_EXT_GET_ADVISORY_SCALING,NULL) : 0;
+      const int sz=rscale2 ? 16*rscale2/256 : 16;
     
       int x=r.left+((r.right-r.left)-sz)/2;
-      int y=r.top+((r.bottom-r.top)-sz2)/2;
+      int y=r.top+((r.bottom-r.top)-sz)/2;
       if (m_is_button)
       {
         if (isdown && ishover) { x++; y++; }
       }
 
-      LICE_ScaledBlit(drawbm,m_iconCfg->image,x,y,sz,sz2,0.0f,0.0f,
+      LICE_ScaledBlit(drawbm,m_iconCfg->image,x,y,sz,sz,0.0f,0.0f,
         (float)m_iconCfg->image->getWidth(),
         (float)m_iconCfg->image->getHeight(),alpha,LICE_BLIT_MODE_COPY|LICE_BLIT_FILTER_BILINEAR|LICE_BLIT_USE_ALPHA);
 
@@ -330,6 +325,7 @@ void WDL_VirtualIconButton::OnPaint(LICE_IBitmap *drawbm, int origin_x, int orig
     if (m_checkstate>=0 && !m_iconCfg)
     {
       RECT tr=r2;
+      tr.left+=2;
       int sz=tr.bottom-tr.top;
       int adj = 2*rscale/WDL_VWND_SCALEBASE;
       r2.left+=sz+adj;
@@ -369,17 +365,17 @@ void WDL_VirtualIconButton::OnPaint(LICE_IBitmap *drawbm, int origin_x, int orig
       font->SetBkMode(TRANSPARENT);
       font->SetTextColor(fgc);
 
-      r2.left += m_margin_l;
-      r2.right -= m_margin_r;
-      r2.top += m_margin_t;
-      r2.bottom -= m_margin_b;
+      r2.left += m_margin_l * rscale / WDL_VWND_SCALEBASE;
+      r2.right -= m_margin_r * rscale / WDL_VWND_SCALEBASE;
+      r2.top += m_margin_t * rscale / WDL_VWND_SCALEBASE;
+      r2.bottom -= m_margin_b * rscale / WDL_VWND_SCALEBASE;
 
       if (isdown)
       {
-        if (m_textalign<0) r2.left+=1;
-        else if (m_textalign>0) r2.right+=1;
-        else r2.left+=2;
-        r2.top+=2;
+        if (m_textalign<0) r2.left+= rscale / WDL_VWND_SCALEBASE;
+        else if (m_textalign>0) r2.right+= rscale / WDL_VWND_SCALEBASE;
+        else r2.left+=2 * rscale / WDL_VWND_SCALEBASE;
+        r2.top+=2 * rscale/WDL_VWND_SCALEBASE;
       }
       int f = DT_SINGLELINE|DT_NOPREFIX;
       if (isVert)
@@ -420,6 +416,7 @@ void WDL_VirtualIconButton::OnPaint(LICE_IBitmap *drawbm, int origin_x, int orig
     if (brcol != -100)
     {
       RECT r=m_position;
+      ScaleRect(&r,rscale);
 
       int bh=(r.bottom-r.top)/5;
       if (bh<1) bh=1;
@@ -457,25 +454,12 @@ void WDL_VirtualIconButton::OnMouseMove(int xpos, int ypos)
   {
     int wp=m_pressed;
 
-    WDL_VWnd *parhit = GetParent();
-    if (parhit)
-    {
-      parhit = parhit->VirtWndFromPoint(m_position.left+xpos,m_position.top+ypos,0);
-    }
-    else if (!parhit)
-    {
-      // special case if no parent
-      if (xpos >= 0 && xpos < m_position.right-m_position.left && ypos >= 0 && ypos < m_position.bottom-m_position.top) parhit=this;      
-    }
-    
-    if (parhit == this)
-    {
+    RECT r;
+    GetPosition(&r);
+    if (xpos >= 0 && xpos < r.right-r.left && ypos >= 0 && ypos < r.bottom-r.top)
       m_pressed|=2;
-    }
     else
-    {
       m_pressed&=~2;
-    }
 
     if ((m_pressed&3)!=(wp&3))
     {
@@ -575,6 +559,11 @@ static void GenSubMenu(HMENU menu, int *x, WDL_PtrList<char> *items, int curitem
 
     if (!strcmp(mi.dwTypeData,"<SEP>")) mi.fType=MFT_SEPARATOR;
     else if (!strcmp(mi.dwTypeData,"</SUB>")) break; // done!
+    if (!strncmp(mi.dwTypeData,"<GRAY>",6))
+    {
+      mi.dwTypeData += 6;
+      mi.fState |= MF_GRAYED;
+    }
     else if (!strncmp(mi.dwTypeData,"<SUB>",5))
     {
       mi.hSubMenu= CreatePopupMenu();
@@ -663,13 +652,13 @@ void WDL_VirtualComboBox::OnPaint(LICE_IBitmap *drawbm, int origin_x, int origin
     if (m_font && m_items.Get(m_curitem)&&m_items.Get(m_curitem)[0])
     {
       RECT tr=r;
-      tr.left+=2;
-      tr.right-=16;
+      tr.left+=3;
+      tr.right-=(r.bottom-r.top)-2;
       m_font->SetTextColor(tcol);
       if (m_align == 0)
       {
         RECT r2={0,};
-        m_font->DrawText(drawbm,m_items.Get(m_curitem),-1,&tr,DT_SINGLELINE|DT_CALCRECT|DT_NOPREFIX);
+        m_font->DrawText(drawbm,m_items.Get(m_curitem),-1,&r2,DT_SINGLELINE|DT_CALCRECT|DT_NOPREFIX);
         m_font->DrawText(drawbm,m_items.Get(m_curitem),-1,&tr,DT_SINGLELINE|DT_VCENTER|(r2.right < tr.right-tr.left ? DT_CENTER : DT_LEFT)|DT_NOPREFIX);
       }
       else
@@ -691,7 +680,7 @@ void WDL_VirtualComboBox::OnPaint(LICE_IBitmap *drawbm, int origin_x, int origin
       int a=(bs/4)&~1;
 
       LICE_Line(drawbm,l,r.top,l,r.bottom-1,pencol,1.0f,LICE_BLIT_MODE_COPY,false);
-      LICE_Line(drawbm,l-1,r.top,l-1,r.bottom-1,pencol2,1.0f,LICE_BLIT_MODE_COPY,false);
+      if (pencol2!=pencol) LICE_Line(drawbm,l-1,r.top,l-1,r.bottom-1,pencol2,1.0f,LICE_BLIT_MODE_COPY,false);
 
       LICE_Line(drawbm,l+bs/2-a,r.top+bs/2-a/2,
                        l+bs/2,r.top+bs/2+a/2,tcol,1.0f,LICE_BLIT_MODE_COPY,true);
@@ -714,6 +703,8 @@ void WDL_VirtualComboBox::OnPaint(LICE_IBitmap *drawbm, int origin_x, int origin
 
 WDL_VirtualStaticText::WDL_VirtualStaticText()
 {
+  calculate_text=NULL;
+  calculate_text_ctx=NULL;
   m_dotint=false;
   m_bkbm=0;
   m_margin_r=m_margin_l=0;
@@ -726,18 +717,19 @@ WDL_VirtualStaticText::WDL_VirtualStaticText()
   m_didvert=0;
   m_didalign=-1;
   m_wantabbr=false;
+  m_scale_for_text=0;
 }
 
 WDL_VirtualStaticText::~WDL_VirtualStaticText()
 {
 }
 
-void WDL_VirtualStaticText::SetText(const char *text) 
+void WDL_VirtualStaticText::SetText(const char *text, bool redraw)
 { 
   if (strcmp(m_text.Get(),text?text:""))
   {
     m_text.Set(text?text:"");
-    if (m_font) RequestRedraw(NULL); 
+    if (redraw && m_font) RequestRedraw(NULL); 
   }
 }
 
@@ -787,6 +779,13 @@ int WDL_VirtualStaticText::OnMouseDown(int xpos, int ypos)
 
 void WDL_VirtualStaticText::OnPaint(LICE_IBitmap *drawbm, int origin_x, int origin_y, RECT *cliprect, int rscale)
 {
+  if (calculate_text) calculate_text(this,calculate_text_ctx, &m_text);
+  if (drawbm)
+  {
+    m_scale_for_text = (int)drawbm->Extended(LICE_EXT_GET_ANY_SCALING,NULL);
+    if (rscale && rscale != 256) // only used on macOS
+      m_scale_for_text = ((m_scale_for_text ? m_scale_for_text:256) * 256) / rscale;
+  }
   RECT r=m_position;
   ScaleRect(&r,rscale);
   r.left+=origin_x;
@@ -867,10 +866,10 @@ void WDL_VirtualStaticText::OnPaint(LICE_IBitmap *drawbm, int origin_x, int orig
 
   if (m_text.Get()[0])
   {
-    r.left += m_margin_l;
-    r.right -= m_margin_r;
-    r.top += m_margin_t;
-    r.bottom -= m_margin_b;
+    r.left += m_margin_l * rscale / WDL_VWND_SCALEBASE;
+    r.right -= m_margin_r * rscale / WDL_VWND_SCALEBASE;
+    r.top += m_margin_t * rscale / WDL_VWND_SCALEBASE;
+    r.bottom -= m_margin_b * rscale / WDL_VWND_SCALEBASE;
 
     m_didvert=m_vfont && (r.right-r.left)<(r.bottom-r.top)/2;
     LICE_IFont *font = m_didvert ? m_vfont : m_font;
@@ -920,7 +919,7 @@ void WDL_VirtualStaticText::OnPaint(LICE_IBitmap *drawbm, int origin_x, int orig
 
       if (m_wantabbr)
       {
-        if (len && txt[len-1] > 0 && isdigit(txt[len-1]))
+        if (len && txt[len-1] > 0 && isdigit_safe(txt[len-1]))
         {
           RECT tr = { 0, 0, 0, 0 };
           font->DrawText(drawbm, txt, -1, &tr, DT_SINGLELINE|DT_NOPREFIX|DT_CALCRECT);
@@ -930,7 +929,7 @@ void WDL_VirtualStaticText::OnPaint(LICE_IBitmap *drawbm, int origin_x, int orig
             int i;
             for (i=len-1; i >= 0; --i)
             {
-              if (txt[i] < 0 || !isdigit(txt[i]) || len-i > 4) break;
+              if (txt[i] < 0 || !isdigit_safe(txt[i]) || len-i > 4) break;
             }
             strcat(abbrbuf, txt+i+1);
 
@@ -984,90 +983,6 @@ void WDL_VirtualStaticText::OnPaint(LICE_IBitmap *drawbm, int origin_x, int orig
 
   }
   WDL_VWnd::OnPaint(drawbm,origin_x,origin_y,cliprect,rscale);
-}
-
-
-int WDL_VirtualStaticText::GetCharFromCoord(int xpos, int ypos)
-{
-  LICE_IFont *font = (m_didvert ? m_vfont : m_font);
-  if (!font) return -1;
-  
-  const char* str = m_text.Get();
-  const int len = m_text.GetLength();
-  if (!len) return -1;
-
-  // for align left/right, we could DT_CALCRECT with 1 char, then 2, etc, but that won't work for align center
-  // so we'll just estimate
-  RECT tr = { 0, 0, m_position.right-m_position.left, m_position.bottom-m_position.top };
-  font->DrawText(0, str, len, &tr, DT_SINGLELINE|DT_NOPREFIX|DT_CALCRECT);
-  int tw = tr.right;
-  int th = tr.bottom;
-
-  RECT r = m_position;
-  if (m_wantborder)
-  {
-    r.left++;
-    r.top++;
-    r.right--;
-    r.bottom--;
-  }
-  r.left += m_margin_l;
-  r.top += m_margin_t;
-  r.right -= m_margin_r;
-  r.bottom -= m_margin_b;
-  int w = r.right-r.left;
-  int h = r.bottom-r.top;
-
-  if (m_didvert)
-  {
-    r.left += (w-tw)/2;
-    r.right -= (w-tw)/2;
-  }
-  else
-  {
-    r.top += (h-th)/2;
-    r.bottom -= (h-th)/2;
-  }
-
-  if (m_didalign < 0)
-  {
-    if (m_didvert) r.bottom = r.top+th;    
-    else r.right = r.left+tw;    
-  }
-  else if (m_didalign > 0)
-  {
-    if (m_didvert) r.top = r.bottom-th;
-    else r.left = r.right-tw;
-  }
-  else
-  {
-    if (m_didvert) 
-    {
-      r.top += (h-th)/2;
-      r.bottom -= (h-th)/2;
-    }
-    else
-    {
-      r.left += (w-tw)/2;
-      r.right -= (w-tw)/2;
-    }
-  }
-
-  int c=-1;
-  if (m_didvert)
-  {
-    if (ypos < r.top) c=-1;
-    else if (ypos > r.bottom) c=len;
-    else c = (int)((double)len*(double)(ypos-r.top)/(double)(r.bottom-r.top));
-  }
-  else
-  {
-    if (xpos < r.left) c=-1;
-    else if (xpos > r.right) c=len;
-    else c = (int)((double)len*(double)(xpos-r.left)/(double)(r.right-r.left));
-  }
-
-  return c;
 }
 
 

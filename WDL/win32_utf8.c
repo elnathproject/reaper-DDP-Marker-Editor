@@ -1,4 +1,4 @@
-#if defined(_WIN32) && !defined(WDL_WIN32_UTF8_NO_UI_IMPL)
+#if defined(_WIN32) && !defined(WDL_WIN32_UTF8_NO_UI_IMPL) && !defined(WDL_WIN32_UTF8_MINI_UI_IMPL)
 #include <shlobj.h>
 #include <commctrl.h>
 #endif
@@ -17,16 +17,23 @@ extern "C" {
 
 
 #ifndef WDL_UTF8_MAXFNLEN
-#define WDL_UTF8_MAXFNLEN 2048
+  // only affects calls to GetCurrentDirectoryUTF8() and a few others
+  // could make them all dynamic using WIDETOMB_ALLOC() but meh the callers probably never pass more than 4k anyway
+#define WDL_UTF8_MAXFNLEN 4096
 #endif
 
 #define MBTOWIDE(symbase, src) \
                 int symbase##_size; \
                 WCHAR symbase##_buf[1024]; \
-                WCHAR *symbase = (symbase##_size=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,src,-1,NULL,0)) >= 1000 ? (WCHAR *)malloc(symbase##_size * sizeof(WCHAR) + 10) : symbase##_buf; \
+                WCHAR *symbase = (symbase##_size=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,src,-1,NULL,0)) >= 1000 ? (WCHAR *)malloc(symbase##_size * sizeof(WCHAR) + 24) : symbase##_buf; \
                 int symbase##_ok = symbase ? (MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,src,-1,symbase,symbase##_size < 1 ? 1024 : symbase##_size)) : 0
 
 #define MBTOWIDE_FREE(symbase) if (symbase != symbase##_buf) free(symbase)
+
+#define MBTOWIDE_UI(symbase, src) \
+                WCHAR symbase##_buf[1024]; \
+                WCHAR * const symbase = WDL_utf8_to_utf16(src,symbase##_buf,sizeof(symbase##_buf),0); \
+                const int symbase##_ok = !!symbase
 
 
 #define WIDETOMB_ALLOC(symbase, length) \
@@ -36,9 +43,29 @@ extern "C" {
 
 #define WIDETOMB_FREE(symbase) if (symbase != symbase##_buf) free(symbase)
 
-BOOL WDL_HasUTF8(const char *_str)
+static BOOL WDL_HasUTF8_FILENAME(const char *_str)
 {
-  return WDL_DetectUTF8(_str) > 0;
+  return WDL_DetectUTF8(_str) > 0 || (_str && strlen(_str)>=256);
+}
+
+static void wdl_utf8_correctlongpath(WCHAR *buf)
+{
+  const WCHAR *insert;
+  WCHAR *wr;
+  int skip = 0;
+  if (!buf || !buf[0] || wcslen(buf) < 256) return;
+  if (buf[1] == ':') insert=L"\\\\?\\";
+  else if (buf[0] == '\\' && buf[1] == '\\') { insert = L"\\\\?\\UNC\\"; skip=2; }
+  else return;
+
+  wr = buf + wcslen(insert);
+  memmove(wr, buf + skip, (wcslen(buf+skip)+1)*2);
+  memmove(buf,insert,wcslen(insert)*2);
+  while (*wr)
+  {
+    if (*wr == '/') *wr = '\\';
+    wr++;
+  }
 }
 
 #ifdef AND_IS_NOT_WIN9X
@@ -58,10 +85,24 @@ BOOL WDL_HasUTF8(const char *_str)
 
 static ATOM s_combobox_atom;
 #define WDL_UTF8_OLDPROCPROP "WDLUTF8OldProc"
+#define WDL_UTF8_OLDPROCPROP_LVSTATE WDL_UTF8_OLDPROCPROP "BG"
+
+#ifdef _DEBUG
+static int wdl_utf8_validate_classname(HWND h, const char *n)
+{
+  char buf[128];
+  return !h || (GetClassName(h,buf,sizeof(buf)) && !strcmp(buf,n));
+}
+#endif
 
 int GetWindowTextUTF8(HWND hWnd, LPTSTR lpString, int nMaxCount)
 {
-  if (!lpString) return 0;
+  if (WDL_NOT_NORMALLY(!lpString || nMaxCount < 1)) return 0;
+  if (WDL_NOT_NORMALLY(hWnd == NULL))
+  {
+    *lpString = 0;
+    return 0;
+  }
   if (nMaxCount>0 AND_IS_NOT_WIN9X)
   {
     int alloc_size=nMaxCount;
@@ -70,7 +111,37 @@ int GetWindowTextUTF8(HWND hWnd, LPTSTR lpString, int nMaxCount)
     if (s_combobox_atom && s_combobox_atom == GetClassWord(hWnd,GCW_ATOM) && GetProp(hWnd,WDL_UTF8_OLDPROCPROP))
     {
       HWND h2=FindWindowEx(hWnd,NULL,"Edit",NULL);
-      if (h2) hWnd=h2;
+      if (h2)
+      {
+        hWnd=h2;
+      }
+      else
+      {
+        // get via selection
+        int sel = (int) SendMessage(hWnd,CB_GETCURSEL,0,0);
+        if (sel>=0)
+        {
+          int len = (int) SendMessage(hWnd,CB_GETLBTEXTLEN,sel,0);
+          char *p = lpString;
+          if (len > nMaxCount-1) 
+          {
+            p = (char*)calloc(len+1,1);
+            len = nMaxCount-1;
+          }
+          lpString[0]=0;
+          if (p)
+          {
+            SendMessage(hWnd,CB_GETLBTEXT,sel,(LPARAM)p);
+            if (p!=lpString) 
+            {
+              memcpy(lpString,p,len);
+              lpString[len]=0;
+              free(p);
+            }
+            return len;
+          }
+        }
+      }
     }
 
     // prevent large values of nMaxCount from allocating memory unless the underlying text is big too
@@ -103,7 +174,9 @@ int GetWindowTextUTF8(HWND hWnd, LPTSTR lpString, int nMaxCount)
 UINT GetDlgItemTextUTF8(HWND hDlg, int nIDDlgItem, LPTSTR lpString, int nMaxCount)
 {
   HWND h = GetDlgItem(hDlg,nIDDlgItem);
-  if (h) return GetWindowTextUTF8(h,lpString,nMaxCount);
+  if (WDL_NORMALLY(h!=NULL)) return GetWindowTextUTF8(h,lpString,nMaxCount);
+  if (lpString && nMaxCount > 0)
+    *lpString = 0;
   return 0;
 }
 
@@ -111,11 +184,15 @@ UINT GetDlgItemTextUTF8(HWND hDlg, int nIDDlgItem, LPTSTR lpString, int nMaxCoun
 BOOL SetDlgItemTextUTF8(HWND hDlg, int nIDDlgItem, LPCTSTR lpString)
 {
   HWND h = GetDlgItem(hDlg,nIDDlgItem);
-  if (!h) return FALSE;
+  if (WDL_NOT_NORMALLY(!h)) return FALSE;
 
-  if (WDL_HasUTF8(lpString) AND_IS_NOT_WIN9X)
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!lpString)) return FALSE;
+#endif
+
+  if (WDL_DetectUTF8(lpString)!=0 AND_IS_NOT_WIN9X)
   {
-    MBTOWIDE(wbuf,lpString);
+    MBTOWIDE_UI(wbuf,lpString);
     if (wbuf_ok)
     {
       BOOL rv = SetWindowTextW(h, wbuf);
@@ -134,7 +211,7 @@ static LRESULT WINAPI __forceUnicodeWndProc(HWND hwnd, UINT uMsg, WPARAM wParam,
 {
   if (uMsg == WM_SETTEXT && lParam)
   {
-    MBTOWIDE(wbuf,(const char *)lParam);
+    MBTOWIDE_UI(wbuf,(const char *)lParam);
     if (wbuf_ok)
     {
       LRESULT rv = DefWindowProcW(hwnd, uMsg, wParam, (LPARAM)wbuf);
@@ -148,12 +225,17 @@ static LRESULT WINAPI __forceUnicodeWndProc(HWND hwnd, UINT uMsg, WPARAM wParam,
 
 BOOL SetWindowTextUTF8(HWND hwnd, LPCTSTR str)
 {
-  if (WDL_HasUTF8(str) AND_IS_NOT_WIN9X)
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!hwnd || !str)) return FALSE;
+#endif
+  if (WDL_DetectUTF8(str) AND_IS_NOT_WIN9X)
   {
     DWORD pid;
     if (GetWindowThreadProcessId(hwnd,&pid) == GetCurrentThreadId() && 
         pid == GetCurrentProcessId() && 
-        !(GetWindowLong(hwnd,GWL_STYLE)&WS_CHILD))
+        !IsWindowUnicode(hwnd) &&
+        !(GetWindowLong(hwnd,GWL_STYLE)&WS_CHILD)
+        )
     {
       LPARAM tmp = SetWindowLongPtr(hwnd, GWLP_WNDPROC, (LPARAM)__forceUnicodeWndProc);
       BOOL rv = SetWindowTextA(hwnd, str);
@@ -162,7 +244,7 @@ BOOL SetWindowTextUTF8(HWND hwnd, LPCTSTR str)
     }
     else
     {
-      MBTOWIDE(wbuf,str);
+      MBTOWIDE_UI(wbuf,str);
       if (wbuf_ok)
       {
         BOOL rv = SetWindowTextW(hwnd, wbuf);
@@ -179,12 +261,12 @@ BOOL SetWindowTextUTF8(HWND hwnd, LPCTSTR str)
 
 int MessageBoxUTF8(HWND hwnd, LPCTSTR lpText, LPCTSTR lpCaption, UINT fl)
 {
-  if ((WDL_HasUTF8(lpText)||WDL_HasUTF8(lpCaption)) AND_IS_NOT_WIN9X)
+  if ((WDL_DetectUTF8(lpText)||WDL_DetectUTF8(lpCaption)) AND_IS_NOT_WIN9X)
   {
-    MBTOWIDE(wbuf,lpText);
+    MBTOWIDE_UI(wbuf,lpText);
     if (wbuf_ok)
     {
-      MBTOWIDE(wcap,lpCaption?lpCaption:"");
+      MBTOWIDE_UI(wcap,lpCaption?lpCaption:"");
       if (wcap_ok)
       {
         int ret=MessageBoxW(hwnd,wbuf,lpCaption?wcap:NULL,fl);
@@ -288,7 +370,7 @@ WCHAR *WDL_UTF8ToWC(const char *buf, BOOL doublenull, int minsize, DWORD *sizeou
   }
 }
 
-#ifndef WDL_WIN32_UTF8_NO_UI_IMPL
+#if !defined(WDL_WIN32_UTF8_NO_UI_IMPL) && !defined(WDL_WIN32_UTF8_MINI_UI_IMPL)
 static BOOL GetOpenSaveFileNameUTF8(LPOPENFILENAME lpofn, BOOL save)
 {
 
@@ -374,12 +456,32 @@ BOOL GetSaveFileNameUTF8(LPOPENFILENAME lpofn)
   return GetOpenSaveFileNameUTF8(lpofn,TRUE);
 }
 
+BOOL SHGetSpecialFolderPathUTF8(HWND hwndOwner, LPTSTR lpszPath, int pszPathLen, int csidl, BOOL create)
+{
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!lpszPath)) return 0;
+#endif
+  if (lpszPath AND_IS_NOT_WIN9X)
+  {
+    WCHAR tmp[4096];
+    if (SHGetSpecialFolderPathW(hwndOwner,tmp,csidl,create))
+    {
+      return WideCharToMultiByte(CP_UTF8,0,tmp,-1,lpszPath,pszPathLen,NULL,NULL) > 0;
+    }
+  }
+  return SHGetSpecialFolderPathA(hwndOwner,lpszPath,csidl,create);
+}
+
+
 #if _MSC_VER > 1700 && defined(_WIN64)
 BOOL SHGetPathFromIDListUTF8(const struct _ITEMIDLIST __unaligned *pidl, LPSTR pszPath, int pszPathLen)
 #else
 BOOL SHGetPathFromIDListUTF8(const struct _ITEMIDLIST *pidl, LPSTR pszPath, int pszPathLen)
 #endif
 {
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!pszPath)) return FALSE;
+#endif
   if (pszPath AND_IS_NOT_WIN9X)
   {
     const int alloc_sz = pszPathLen < 4096 ? 4096 : pszPathLen;
@@ -400,12 +502,15 @@ BOOL SHGetPathFromIDListUTF8(const struct _ITEMIDLIST *pidl, LPSTR pszPath, int 
 
 struct _ITEMIDLIST *SHBrowseForFolderUTF8(struct _browseinfoA *bi)
 {
-  if (bi && (WDL_HasUTF8(bi->pszDisplayName) || WDL_HasUTF8(bi->lpszTitle)) AND_IS_NOT_WIN9X)
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!bi)) return NULL;
+#endif
+  if (bi && (WDL_DetectUTF8(bi->pszDisplayName) || WDL_DetectUTF8(bi->lpszTitle)) AND_IS_NOT_WIN9X)
   {
-    MBTOWIDE(wfn,bi->pszDisplayName);
+    MBTOWIDE_UI(wfn,bi->pszDisplayName);
     if (wfn_ok)
     {
-      MBTOWIDE(wtxt,bi->lpszTitle);
+      MBTOWIDE_UI(wtxt,bi->lpszTitle);
       if (wtxt_ok)
       {
         BROWSEINFOW biw ={ bi->hwndOwner,bi->pidlRoot,wfn,wtxt,bi->ulFlags,bi->lpfn,(LPARAM)bi->lParam,bi->iImage };
@@ -423,7 +528,7 @@ struct _ITEMIDLIST *SHBrowseForFolderUTF8(struct _browseinfoA *bi)
 
 int WDL_UTF8_SendBFFM_SETSEL(HWND hwnd, const char *str)
 {
-  if (IS_NOT_WIN9X_AND WDL_HasUTF8(str))
+  if (IS_NOT_WIN9X_AND WDL_DetectUTF8(str) > 0)
   {
     MBTOWIDE(wc, str);
     if (wc_ok)
@@ -441,9 +546,10 @@ int WDL_UTF8_SendBFFM_SETSEL(HWND hwnd, const char *str)
 
 BOOL SetCurrentDirectoryUTF8(LPCTSTR path)
 {
-  if (WDL_HasUTF8(path) AND_IS_NOT_WIN9X)
+  if (WDL_HasUTF8_FILENAME(path) AND_IS_NOT_WIN9X)
   {
     MBTOWIDE(wbuf,path);
+    if (wbuf_ok) wdl_utf8_correctlongpath(wbuf);
     if (wbuf_ok)
     {
       BOOL rv=SetCurrentDirectoryW(wbuf);
@@ -457,9 +563,10 @@ BOOL SetCurrentDirectoryUTF8(LPCTSTR path)
 
 BOOL RemoveDirectoryUTF8(LPCTSTR path)
 {
-  if (WDL_HasUTF8(path) AND_IS_NOT_WIN9X)
+  if (WDL_HasUTF8_FILENAME(path) AND_IS_NOT_WIN9X)
   {
     MBTOWIDE(wbuf,path);
+    if (wbuf_ok) wdl_utf8_correctlongpath(wbuf);
     if (wbuf_ok)
     {
       BOOL rv=RemoveDirectoryW(wbuf);
@@ -473,9 +580,10 @@ BOOL RemoveDirectoryUTF8(LPCTSTR path)
 
 HINSTANCE LoadLibraryUTF8(LPCTSTR path)
 {
-  if (WDL_HasUTF8(path) AND_IS_NOT_WIN9X)
+  if (WDL_HasUTF8_FILENAME(path) AND_IS_NOT_WIN9X)
   {
     MBTOWIDE(wbuf,path);
+    if (wbuf_ok) wdl_utf8_correctlongpath(wbuf);
     if (wbuf_ok)
     {
       HINSTANCE rv=LoadLibraryW(wbuf);
@@ -492,9 +600,10 @@ HINSTANCE LoadLibraryUTF8(LPCTSTR path)
 
 BOOL CreateDirectoryUTF8(LPCTSTR path, LPSECURITY_ATTRIBUTES attr)
 {
-  if (WDL_HasUTF8(path) AND_IS_NOT_WIN9X)
+  if (WDL_HasUTF8_FILENAME(path) AND_IS_NOT_WIN9X)
   {
     MBTOWIDE(wbuf,path);
+    if (wbuf_ok) wdl_utf8_correctlongpath(wbuf);
     if (wbuf_ok)
     {
       BOOL rv=CreateDirectoryW(wbuf,attr);
@@ -508,9 +617,10 @@ BOOL CreateDirectoryUTF8(LPCTSTR path, LPSECURITY_ATTRIBUTES attr)
 
 BOOL DeleteFileUTF8(LPCTSTR path)
 {
-  if (WDL_HasUTF8(path) AND_IS_NOT_WIN9X)
+  if (WDL_HasUTF8_FILENAME(path) AND_IS_NOT_WIN9X)
   {
     MBTOWIDE(wbuf,path);
+    if (wbuf_ok) wdl_utf8_correctlongpath(wbuf);
     if (wbuf_ok)
     {
       BOOL rv=DeleteFileW(wbuf);
@@ -524,12 +634,14 @@ BOOL DeleteFileUTF8(LPCTSTR path)
 
 BOOL MoveFileUTF8(LPCTSTR existfn, LPCTSTR newfn)
 {
-  if ((WDL_HasUTF8(existfn)||WDL_HasUTF8(newfn)) AND_IS_NOT_WIN9X)
+  if ((WDL_HasUTF8_FILENAME(existfn)||WDL_HasUTF8_FILENAME(newfn)) AND_IS_NOT_WIN9X)
   {
     MBTOWIDE(wbuf,existfn);
+    if (wbuf_ok) wdl_utf8_correctlongpath(wbuf);
     if (wbuf_ok)
     {
       MBTOWIDE(wbuf2,newfn);
+      if (wbuf2_ok) wdl_utf8_correctlongpath(wbuf2);
       if (wbuf2_ok)
       {
         int rv=MoveFileW(wbuf,wbuf2);
@@ -546,12 +658,14 @@ BOOL MoveFileUTF8(LPCTSTR existfn, LPCTSTR newfn)
 
 BOOL CopyFileUTF8(LPCTSTR existfn, LPCTSTR newfn, BOOL fie)
 {
-  if ((WDL_HasUTF8(existfn)||WDL_HasUTF8(newfn)) AND_IS_NOT_WIN9X)
+  if ((WDL_HasUTF8_FILENAME(existfn)||WDL_HasUTF8_FILENAME(newfn)) AND_IS_NOT_WIN9X)
   {
     MBTOWIDE(wbuf,existfn);
+    if (wbuf_ok) wdl_utf8_correctlongpath(wbuf);
     if (wbuf_ok)
     {
       MBTOWIDE(wbuf2,newfn);
+      if (wbuf2_ok) wdl_utf8_correctlongpath(wbuf2);
       if (wbuf2_ok)
       {
         int rv=CopyFileW(wbuf,wbuf2,fie);
@@ -564,6 +678,114 @@ BOOL CopyFileUTF8(LPCTSTR existfn, LPCTSTR newfn, BOOL fie)
     MBTOWIDE_FREE(wbuf);
   }
   return CopyFileA(existfn,newfn,fie);
+}
+
+DWORD GetFileAttributesUTF8(LPCTSTR path)
+{
+  if (WDL_HasUTF8_FILENAME(path) AND_IS_NOT_WIN9X)
+  {
+    MBTOWIDE(wbuf,path);
+    if (wbuf_ok) wdl_utf8_correctlongpath(wbuf);
+    if (wbuf_ok)
+    {
+      DWORD rv=GetFileAttributesW(wbuf);
+      MBTOWIDE_FREE(wbuf);
+      return rv;
+    }
+    MBTOWIDE_FREE(wbuf);
+  }
+  return GetFileAttributesA(path);
+}
+
+DWORD GetModuleFileNameUTF8(HMODULE hModule, LPTSTR lpBuffer, DWORD nBufferLength)
+{
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!lpBuffer||!nBufferLength)) return 0;
+#endif
+  if (lpBuffer && nBufferLength > 1 AND_IS_NOT_WIN9X)
+  {
+
+    WCHAR wbuf[WDL_UTF8_MAXFNLEN];
+    wbuf[0]=0;
+    if (GetModuleFileNameW(hModule,wbuf,WDL_UTF8_MAXFNLEN) && wbuf[0])
+    {
+      int rv=WideCharToMultiByte(CP_UTF8,0,wbuf,-1,lpBuffer,nBufferLength,NULL,NULL);
+      if (rv) return rv;
+    }
+  }
+  return GetModuleFileNameA(hModule,lpBuffer,nBufferLength);
+}
+
+DWORD GetLongPathNameUTF8(LPCTSTR lpszShortPath, LPSTR lpszLongPath, DWORD cchBuffer)
+{
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!lpszShortPath || !lpszLongPath || !cchBuffer)) return 0;
+#endif
+  if (lpszShortPath && lpszLongPath && cchBuffer > 1 AND_IS_NOT_WIN9X)
+  {
+    MBTOWIDE(sbuf,lpszShortPath);
+    if (sbuf_ok)
+    {
+      WCHAR wbuf[WDL_UTF8_MAXFNLEN];
+      wbuf[0]=0;
+      if (GetLongPathNameW(sbuf,wbuf,WDL_UTF8_MAXFNLEN) && wbuf[0])
+      {
+        int rv=WideCharToMultiByte(CP_UTF8,0,wbuf,-1,lpszLongPath,cchBuffer,NULL,NULL);
+        if (rv)
+        {
+          MBTOWIDE_FREE(sbuf);
+          return rv;
+        }
+      }
+      MBTOWIDE_FREE(sbuf);
+    }
+  }
+  return GetLongPathNameA(lpszShortPath, lpszLongPath, cchBuffer);
+}
+
+UINT GetTempFileNameUTF8(LPCTSTR lpPathName, LPCTSTR lpPrefixString, UINT uUnique, LPSTR lpTempFileName)
+{
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!lpPathName || !lpPrefixString || !lpTempFileName)) return 0;
+#endif
+  if (lpPathName && lpPrefixString && lpTempFileName AND_IS_NOT_WIN9X
+      && (WDL_DetectUTF8(lpPathName) > 0 || WDL_DetectUTF8(lpPrefixString) > 0))
+  {
+    MBTOWIDE(sbuf1,lpPathName);
+    if (sbuf1_ok)
+    {
+      MBTOWIDE(sbuf2,lpPrefixString);
+      if (sbuf2_ok)
+      {
+        int rv;
+        WCHAR wbuf[WDL_UTF8_MAXFNLEN];
+        wbuf[0]=0;
+        rv=GetTempFileNameW(sbuf1,sbuf2,uUnique,wbuf);
+        WideCharToMultiByte(CP_UTF8,0,wbuf,-1,lpTempFileName,MAX_PATH,NULL,NULL);
+        MBTOWIDE_FREE(sbuf1);
+        MBTOWIDE_FREE(sbuf2);
+        return rv;
+      }
+      MBTOWIDE_FREE(sbuf1);
+    }
+  }
+  return GetTempFileNameA(lpPathName, lpPrefixString, uUnique, lpTempFileName);
+}
+
+DWORD GetTempPathUTF8(DWORD nBufferLength, LPTSTR lpBuffer)
+{
+  if (lpBuffer && nBufferLength > 1 AND_IS_NOT_WIN9X)
+  {
+
+    WCHAR wbuf[WDL_UTF8_MAXFNLEN];
+    wbuf[0]=0;
+    if (GetTempPathW(WDL_UTF8_MAXFNLEN,wbuf) && wbuf[0])
+    {
+      int rv=WideCharToMultiByte(CP_UTF8,0,wbuf,-1,lpBuffer,nBufferLength,NULL,NULL);
+      if (rv) return rv;
+    }
+  }
+  return GetTempPathA(nBufferLength,lpBuffer);
 }
 
 DWORD GetCurrentDirectoryUTF8(DWORD nBufferLength, LPTSTR lpBuffer)
@@ -584,47 +806,75 @@ DWORD GetCurrentDirectoryUTF8(DWORD nBufferLength, LPTSTR lpBuffer)
 
 HANDLE CreateFileUTF8(LPCTSTR lpFileName,DWORD dwDesiredAccess,DWORD dwShareMode,LPSECURITY_ATTRIBUTES lpSecurityAttributes,DWORD dwCreationDisposition,DWORD dwFlagsAndAttributes,HANDLE hTemplateFile)
 {
-  if (WDL_HasUTF8(lpFileName) AND_IS_NOT_WIN9X)
+  if (WDL_HasUTF8_FILENAME(lpFileName) AND_IS_NOT_WIN9X)
   {
     HANDLE h = INVALID_HANDLE_VALUE;
     
     MBTOWIDE(wstr, lpFileName);
+    if (wstr_ok) wdl_utf8_correctlongpath(wstr);
     if (wstr_ok) h = CreateFileW(wstr,dwDesiredAccess,dwShareMode,lpSecurityAttributes,dwCreationDisposition,dwFlagsAndAttributes,hTemplateFile);
     MBTOWIDE_FREE(wstr);
 
-    if (h != INVALID_HANDLE_VALUE) return h;
+    if (h != INVALID_HANDLE_VALUE || (wstr_ok && (dwDesiredAccess & GENERIC_WRITE))) return h;
   }
   return CreateFileA(lpFileName,dwDesiredAccess,dwShareMode,lpSecurityAttributes,dwCreationDisposition,dwFlagsAndAttributes,hTemplateFile);
 }
 
 
-int DrawTextUTF8(HDC hdc, LPCTSTR str, int nc, LPRECT lpRect, UINT format)
+// expects bytelen when UTF8
+int DrawTextUTF8(HDC hdc, LPCTSTR str, int len, LPRECT lpRect, UINT format)
 {
-  if (WDL_HasUTF8(str) AND_IS_NOT_WIN9X)
+  WDL_ASSERT((format & DT_SINGLELINE) || !(format & (DT_BOTTOM|DT_VCENTER))); // if DT_BOTTOM or DT_VCENTER used, must have DT_SINGLELINE
+
+  // if DT_CALCRECT and DT_WORDBREAK, rect must be provided
+  WDL_ASSERT((format&(DT_CALCRECT|DT_WORDBREAK)) != (DT_CALCRECT|DT_WORDBREAK) ||
+    (lpRect && lpRect->right > lpRect->left && lpRect->bottom > lpRect->top));
+
+  if (WDL_DetectUTF8(str) AND_IS_NOT_WIN9X)
   {
-    if (nc<0) nc=(int)strlen(str);
-
+    MBTOWIDE_UI(wstr, str);
+    if (wstr_ok)
     {
-      MBTOWIDE(wstr, str);
-      if (wstr_ok)
-      {
-        int rv=DrawTextW(hdc,wstr,-1,lpRect,format);;
-        MBTOWIDE_FREE(wstr);
-        return rv;
-      }
+      const int lenuse = len > 0 ? WDL_utf8_bytepos_to_charpos(str, len) : len;
+      int rv=DrawTextW(hdc,wstr,lenuse < 0 ? lenuse : wdl_min(wcslen(wstr), lenuse),lpRect,format);
       MBTOWIDE_FREE(wstr);
+      return rv;
     }
-
+    MBTOWIDE_FREE(wstr);
   }
-  return DrawTextA(hdc,str,nc,lpRect,format);
+  return DrawTextA(hdc,str,len,lpRect,format);
 }
 
+#if !defined(WDL_WIN32_UTF8_NO_UI_IMPL) && !defined(WDL_WIN32_UTF8_MINI_UI_IMPL)
+
+#if defined(_MSC_VER) && _WIN32_WINNT < 0x500
+WINGDIAPI int  WINAPI AddFontResourceExA( __in LPCSTR name, __in DWORD fl, __reserved PVOID res);
+WINGDIAPI int  WINAPI AddFontResourceExW( __in LPCWSTR name, __in DWORD fl, __reserved PVOID res);
+#endif
+
+int AddFontResourceExUTF8(LPCSTR path, DWORD fl, PVOID res)
+{
+  if (WDL_HasUTF8_FILENAME(path) AND_IS_NOT_WIN9X)
+  {
+    MBTOWIDE(wbuf,path);
+    if (wbuf_ok) wdl_utf8_correctlongpath(wbuf);
+    if (wbuf_ok)
+    {
+      int rv = AddFontResourceExW(wbuf, fl, res);
+      MBTOWIDE_FREE(wbuf);
+      return rv;
+    }
+    MBTOWIDE_FREE(wbuf);
+  }
+  return AddFontResourceExA(path, fl, res);
+}
+#endif
 
 BOOL InsertMenuUTF8(HMENU hMenu, UINT uPosition, UINT uFlags, UINT_PTR uIDNewItem, LPCTSTR str)
 {
-  if (!(uFlags&(MF_BITMAP|MF_SEPARATOR)) && str && WDL_HasUTF8(str) AND_IS_NOT_WIN9X)
+  if (!(uFlags&(MF_BITMAP|MF_SEPARATOR)) && str && WDL_DetectUTF8(str) AND_IS_NOT_WIN9X)
   {
-    MBTOWIDE(wbuf,str);
+    MBTOWIDE_UI(wbuf,str);
     if (wbuf_ok)
     {
       BOOL rv=InsertMenuW(hMenu,uPosition,uFlags,uIDNewItem,wbuf);
@@ -638,11 +888,11 @@ BOOL InsertMenuUTF8(HMENU hMenu, UINT uPosition, UINT uFlags, UINT_PTR uIDNewIte
 BOOL InsertMenuItemUTF8( HMENU hMenu,UINT uItem, BOOL fByPosition, LPMENUITEMINFO lpmii)
 {
   if (!lpmii) return FALSE;
-  if ((lpmii->fMask & MIIM_TYPE) && (lpmii->fType&(MFT_SEPARATOR|MFT_STRING|MFT_BITMAP)) == MFT_STRING && lpmii->dwTypeData && WDL_HasUTF8(lpmii->dwTypeData) AND_IS_NOT_WIN9X)
+  if ((lpmii->fMask & MIIM_TYPE) && (lpmii->fType&(MFT_SEPARATOR|MFT_STRING|MFT_BITMAP)) == MFT_STRING && lpmii->dwTypeData && WDL_DetectUTF8(lpmii->dwTypeData) AND_IS_NOT_WIN9X)
   {
     BOOL rv;
     MENUITEMINFOW tmp = *(MENUITEMINFOW*)lpmii;
-    MBTOWIDE(wbuf,lpmii->dwTypeData);
+    MBTOWIDE_UI(wbuf,lpmii->dwTypeData);
     if (wbuf_ok)
     {
 
@@ -660,11 +910,11 @@ BOOL InsertMenuItemUTF8( HMENU hMenu,UINT uItem, BOOL fByPosition, LPMENUITEMINF
 BOOL SetMenuItemInfoUTF8( HMENU hMenu,UINT uItem, BOOL fByPosition, LPMENUITEMINFO lpmii)
 {
   if (!lpmii) return FALSE;
-  if ((lpmii->fMask & MIIM_TYPE) && (lpmii->fType&(MFT_SEPARATOR|MFT_STRING|MFT_BITMAP)) == MFT_STRING && lpmii->dwTypeData && WDL_HasUTF8(lpmii->dwTypeData) AND_IS_NOT_WIN9X)
+  if ((lpmii->fMask & MIIM_TYPE) && (lpmii->fType&(MFT_SEPARATOR|MFT_STRING|MFT_BITMAP)) == MFT_STRING && lpmii->dwTypeData && WDL_DetectUTF8(lpmii->dwTypeData) AND_IS_NOT_WIN9X)
   {
     BOOL rv;
     MENUITEMINFOW tmp = *(MENUITEMINFOW*)lpmii;
-    MBTOWIDE(wbuf,lpmii->dwTypeData);
+    MBTOWIDE_UI(wbuf,lpmii->dwTypeData);
     if (wbuf_ok)
     {
       tmp.cbSize=sizeof(tmp);
@@ -720,11 +970,13 @@ BOOL GetMenuItemInfoUTF8( HMENU hMenu,UINT uItem, BOOL fByPosition, LPMENUITEMIN
 
 FILE *fopenUTF8(const char *filename, const char *mode)
 {
-  if (WDL_HasUTF8(filename) AND_IS_NOT_WIN9X)
+  if (WDL_HasUTF8_FILENAME(filename) AND_IS_NOT_WIN9X)
   {
     MBTOWIDE(wbuf,filename);
+    if (wbuf_ok) wdl_utf8_correctlongpath(wbuf);
     if (wbuf_ok)
     {
+      const char *p = mode;
       FILE *rv;
       WCHAR tb[32];      
       tb[0]=0;
@@ -732,19 +984,31 @@ FILE *fopenUTF8(const char *filename, const char *mode)
       rv=tb[0] ? _wfopen(wbuf,tb) : NULL;
       MBTOWIDE_FREE(wbuf);
       if (rv) return rv;
+
+      while (*p)
+      {
+        if (*p == '+' || *p == 'a' || *p == 'w') return NULL;
+        p++;
+      }
     }
   }
+#ifdef fopen
+#undef fopen
+#endif
   return fopen(filename,mode);
+#define fopen fopenUTF8
 }
 
 int statUTF8(const char *filename, struct stat *buffer)
 {
-  if (WDL_HasUTF8(filename) AND_IS_NOT_WIN9X)
+  if (WDL_HasUTF8_FILENAME(filename) AND_IS_NOT_WIN9X)
   {
     MBTOWIDE(wbuf,filename);
+    if (wbuf_ok) wdl_utf8_correctlongpath(wbuf);
     if (wbuf_ok)
     {
-      int rv=_wstat(wbuf,(struct _stat*)buffer);
+      int rv;
+      rv=_wstat(wbuf,(struct _stat*)buffer);
       MBTOWIDE_FREE(wbuf);
       if (!rv) return rv;
     }
@@ -753,7 +1017,114 @@ int statUTF8(const char *filename, struct stat *buffer)
       MBTOWIDE_FREE(wbuf);
     }
   }
-  return stat(filename,buffer);
+  return _stat(filename,(struct _stat*)buffer);
+}
+
+
+#if defined(_MSC_VER) && _MSC_VER >= 1400 && _MSC_VER < 1500 && defined(_MT) && !defined(_DLL)
+
+struct _tiddata {
+    unsigned long   _tid;       /* thread ID */
+
+
+    uintptr_t _thandle;         /* thread handle */
+
+    int     _terrno;            /* errno value */
+    unsigned long   _tdoserrno; /* _doserrno value */
+    unsigned int    _fpds;      /* Floating Point data segment */
+    unsigned long   _holdrand;  /* rand() seed value */
+    char *      _token;         /* ptr to strtok() token */
+    wchar_t *   _wtoken;        /* ptr to wcstok() token */
+    unsigned char * _mtoken;    /* ptr to _mbstok() token */
+
+    /* following pointers get malloc'd at runtime */
+    char *      _errmsg;        /* ptr to strerror()/_strerror() buff */
+    wchar_t *   _werrmsg;       /* ptr to _wcserror()/__wcserror() buff */
+    char *      _namebuf0;      /* ptr to tmpnam() buffer */
+    wchar_t *   _wnamebuf0;     /* ptr to _wtmpnam() buffer */
+    char *      _namebuf1;      /* ptr to tmpfile() buffer */
+    wchar_t *   _wnamebuf1;     /* ptr to _wtmpfile() buffer */
+    char *      _asctimebuf;    /* ptr to asctime() buffer */
+    wchar_t *   _wasctimebuf;   /* ptr to _wasctime() buffer */
+    void *      _gmtimebuf;     /* ptr to gmtime() structure */
+    char *      _cvtbuf;        /* ptr to ecvt()/fcvt buffer */
+    unsigned char _con_ch_buf[MB_LEN_MAX];
+                                /* ptr to putch() buffer */
+    unsigned short _ch_buf_used;   /* if the _con_ch_buf is used */
+
+    /* following fields are needed by _beginthread code */
+    void *      _initaddr;      /* initial user thread address */
+    void *      _initarg;       /* initial user thread argument */
+
+    /* following three fields are needed to support signal handling and
+     * runtime errors */
+    void *      _pxcptacttab;   /* ptr to exception-action table */
+    void *      _tpxcptinfoptrs; /* ptr to exception info pointers */
+    int         _tfpecode;      /* float point exception code */
+
+    /* pointer to the copy of the multibyte character information used by
+     * the thread */
+    pthreadmbcinfo  ptmbcinfo;
+
+    /* pointer to the copy of the locale informaton used by the thead */
+    pthreadlocinfo  ptlocinfo;
+    int         _ownlocale;     /* if 1, this thread owns its own locale */
+
+    // there is a lot more but we don't care much
+};
+
+
+typedef struct _tiddata * _ptiddata;
+
+_ptiddata _getptd_noexit(void);
+int __init_time(threadlocinfo *_LocInfo);
+
+static void WDL_UTF8_win32_crthooks()
+{
+  // override UTF-8 and regenerate date locale info
+  _ptiddata ptd = _getptd_noexit();
+  if (ptd && ptd->ptlocinfo && ptd->ptlocinfo->lc_codepage != CP_UTF8)
+  {
+    ptd->ptlocinfo->lc_codepage = CP_UTF8;
+    __init_time(ptd->ptlocinfo);
+  }
+}
+#define WDL_UTF8_HOOKLOCALE
+#endif
+
+
+size_t strftimeUTF8(char *buf, size_t maxsz, const char *fmt, const struct tm *timeptr)
+{
+#if !defined(_MSC_VER) || _MSC_VER >= 1800
+  if (buf && fmt && maxsz>0 AND_IS_NOT_WIN9X)
+  {
+    MBTOWIDE(wfmt, fmt);
+    WIDETOMB_ALLOC(wbuf,maxsz);
+    if (wfmt_ok && wbuf)
+    {
+      wbuf[0]=0;
+      if (!wcsftime(wbuf,wbuf_size / sizeof(WCHAR), wfmt, timeptr)) buf[0]=0;
+      else if (!WideCharToMultiByte(CP_UTF8,0,wbuf,-1,buf,maxsz,NULL,NULL))
+        buf[maxsz-1]=0;
+
+      MBTOWIDE_FREE(wfmt);
+      WIDETOMB_FREE(wbuf);
+      return (int)strlen(buf);
+    }
+    MBTOWIDE_FREE(wfmt);
+    WIDETOMB_FREE(wbuf);
+  }
+#endif
+
+#ifdef WDL_UTF8_HOOKLOCALE
+   WDL_UTF8_win32_crthooks();
+#endif
+
+#ifdef strftime
+#undef strftime
+#endif
+  return strftime(buf,maxsz,fmt,timeptr);
+#define strftime(a,b,c,d) strftimeUTF8(a,b,c,d)
 }
 
 LPSTR GetCommandParametersUTF8()
@@ -810,7 +1181,11 @@ int GetKeyNameTextUTF8(LONG lParam, LPTSTR lpString, int nMaxCount)
 
 HINSTANCE ShellExecuteUTF8(HWND hwnd, LPCTSTR lpOp, LPCTSTR lpFile, LPCTSTR lpParm, LPCTSTR lpDir, INT nShowCmd)
 {
-  if (IS_NOT_WIN9X_AND (WDL_HasUTF8(lpOp)||WDL_HasUTF8(lpFile)||WDL_HasUTF8(lpParm)||WDL_HasUTF8(lpDir)))
+  // wdl_utf8_correctlongpath?
+  if (IS_NOT_WIN9X_AND (WDL_DetectUTF8(lpOp) > 0 ||
+                        WDL_DetectUTF8(lpFile) > 0 ||
+                        WDL_DetectUTF8(lpParm) > 0 ||
+                        WDL_DetectUTF8(lpDir) > 0))
   {
     DWORD sz;
     WCHAR *p1=lpOp ? WDL_UTF8ToWC(lpOp,0,0,&sz) : NULL;
@@ -829,6 +1204,9 @@ HINSTANCE ShellExecuteUTF8(HWND hwnd, LPCTSTR lpOp, LPCTSTR lpFile, LPCTSTR lpPa
 
 BOOL GetUserNameUTF8(LPTSTR lpString, LPDWORD nMaxCount)
 {
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!lpString||!nMaxCount)) return FALSE;
+#endif
   if (IS_NOT_WIN9X_AND lpString && nMaxCount)
   {
     WIDETOMB_ALLOC(wtmp,*nMaxCount);
@@ -855,6 +1233,9 @@ BOOL GetUserNameUTF8(LPTSTR lpString, LPDWORD nMaxCount)
 
 BOOL GetComputerNameUTF8(LPTSTR lpString, LPDWORD nMaxCount)
 {
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!lpString||!nMaxCount)) return 0;
+#endif
   if (IS_NOT_WIN9X_AND lpString && nMaxCount)
   {
     WIDETOMB_ALLOC(wtmp,*nMaxCount);
@@ -879,6 +1260,189 @@ BOOL GetComputerNameUTF8(LPTSTR lpString, LPDWORD nMaxCount)
   return GetComputerNameA(lpString, nMaxCount);
 }
 
+#define MBTOWIDE_NULLOK(symbase, src) \
+                int symbase##_size; \
+                WCHAR symbase##_buf[256]; \
+                WCHAR *symbase = (src)==NULL ? NULL : ((symbase##_size=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,src,-1,NULL,0)) >= 248 ? (WCHAR *)malloc(symbase##_size * sizeof(WCHAR) + 10) : symbase##_buf); \
+                int symbase##_ok = symbase ? (MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,src,-1,symbase,symbase##_size < 1 ? 256 : symbase##_size)) : (src)==NULL
+
+
+// these only bother using Wide versions if the filename has wide chars
+// (for now)
+#define PROFILESTR_COMMON_BEGIN(ret_type) \
+  if (IS_NOT_WIN9X_AND fnStr && WDL_DetectUTF8(fnStr) > 0) \
+  { \
+    BOOL do_rv = 0; \
+    ret_type rv = 0; \
+    MBTOWIDE(wfn,fnStr); \
+    MBTOWIDE_NULLOK(wapp,appStr); \
+    MBTOWIDE_NULLOK(wkey,keyStr); \
+    if (wfn_ok && wapp_ok && wkey_ok) {
+
+#define PROFILESTR_COMMON_END } /* wfn_ok etc */ \
+    MBTOWIDE_FREE(wfn); \
+    MBTOWIDE_FREE(wapp); \
+    MBTOWIDE_FREE(wkey); \
+    if (do_rv) return rv; \
+  } /* if has utf8 etc */ \
+
+UINT GetPrivateProfileIntUTF8(LPCTSTR appStr, LPCTSTR keyStr, INT def, LPCTSTR fnStr)
+{
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!fnStr || !keyStr || !appStr)) return 0;
+#endif
+
+  PROFILESTR_COMMON_BEGIN(UINT)
+
+  rv = GetPrivateProfileIntW(wapp,wkey,def,wfn);
+  do_rv = 1;
+
+  PROFILESTR_COMMON_END
+  return GetPrivateProfileIntA(appStr,keyStr,def,fnStr);
+}
+
+DWORD GetPrivateProfileStringUTF8(LPCTSTR appStr, LPCTSTR keyStr, LPCTSTR defStr, LPTSTR retStr, DWORD nSize, LPCTSTR fnStr)
+{
+  PROFILESTR_COMMON_BEGIN(DWORD)
+  MBTOWIDE_NULLOK(wdef, defStr);
+
+  WIDETOMB_ALLOC(buf, nSize);
+
+  if (wdef_ok && buf)
+  {
+    const DWORD nullsz = (!wapp || !wkey) ? 2 : 1;
+    rv = GetPrivateProfileStringW(wapp,wkey,wdef,buf,(DWORD) (buf_size / sizeof(WCHAR)),wfn);
+    if (nSize<=nullsz)
+    {
+      memset(retStr,0,nSize);
+      rv=0;
+    }
+    else
+    {
+      // rv does not include null character(s)
+      if (rv>0) rv = WideCharToMultiByte(CP_UTF8,0,buf,rv,retStr,nSize-nullsz,NULL,NULL);
+      if (rv > nSize-nullsz) rv=nSize-nullsz;
+      memset(retStr + rv,0,nullsz);
+    }
+    do_rv = 1;
+  }
+  
+  MBTOWIDE_FREE(wdef);
+  WIDETOMB_FREE(buf);
+  PROFILESTR_COMMON_END
+  return GetPrivateProfileStringA(appStr,keyStr,defStr,retStr,nSize,fnStr);
+}
+
+BOOL WritePrivateProfileStringUTF8(LPCTSTR appStr, LPCTSTR keyStr, LPCTSTR str, LPCTSTR fnStr)
+{
+  PROFILESTR_COMMON_BEGIN(BOOL)
+  MBTOWIDE_NULLOK(wval, str);
+  if (wval_ok)
+  {
+    rv = WritePrivateProfileStringW(wapp,wkey,wval,wfn);
+    do_rv = 1;
+  }
+  MBTOWIDE_FREE(wval);
+
+  PROFILESTR_COMMON_END
+  return WritePrivateProfileStringA(appStr,keyStr,str,fnStr);
+}
+
+BOOL GetPrivateProfileStructUTF8(LPCTSTR appStr, LPCTSTR keyStr, LPVOID pStruct, UINT uSize, LPCTSTR fnStr)
+{
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!fnStr || !keyStr || !appStr)) return 0;
+#endif
+  PROFILESTR_COMMON_BEGIN(BOOL)
+
+  rv = GetPrivateProfileStructW(wapp,wkey,pStruct,uSize,wfn);
+  do_rv = 1;
+
+  PROFILESTR_COMMON_END
+  return GetPrivateProfileStructA(appStr,keyStr,pStruct,uSize,fnStr);
+}
+
+BOOL WritePrivateProfileStructUTF8(LPCTSTR appStr, LPCTSTR keyStr, LPVOID pStruct, UINT uSize, LPCTSTR fnStr)
+{
+#ifdef _DEBUG
+  if (WDL_NOT_NORMALLY(!fnStr || !keyStr || !appStr)) return 0;
+#endif
+
+  PROFILESTR_COMMON_BEGIN(BOOL)
+
+  rv = WritePrivateProfileStructW(wapp,wkey,pStruct,uSize,wfn);
+  do_rv = 1;
+
+  PROFILESTR_COMMON_END
+  return WritePrivateProfileStructA(appStr,keyStr,pStruct,uSize,fnStr);
+}
+
+
+#undef PROFILESTR_COMMON_BEGIN
+#undef PROFILESTR_COMMON_END
+
+
+BOOL CreateProcessUTF8(LPCTSTR lpApplicationName,
+  LPTSTR lpCommandLine, 
+  LPSECURITY_ATTRIBUTES lpProcessAttributes, LPSECURITY_ATTRIBUTES lpThreadAttributes,
+  BOOL bInheritHandles,
+  DWORD dwCreationFlags, LPVOID lpEnvironment,  // pointer to new environment block
+  LPCTSTR lpCurrentDirectory,
+  LPSTARTUPINFO lpStartupInfo,
+  LPPROCESS_INFORMATION lpProcessInformation )
+{
+  // wdl_utf8_correctlongpath?
+
+  // special case ver
+  if (IS_NOT_WIN9X_AND (
+        WDL_DetectUTF8(lpApplicationName) > 0 ||
+        WDL_DetectUTF8(lpCommandLine) > 0 ||
+        WDL_DetectUTF8(lpCurrentDirectory) > 0
+        )
+      )
+  {
+    MBTOWIDE_NULLOK(appn, lpApplicationName);
+    MBTOWIDE_NULLOK(cmdl, lpCommandLine);
+    MBTOWIDE_NULLOK(curd, lpCurrentDirectory);
+
+    if (appn_ok && cmdl_ok && curd_ok)
+    {
+      BOOL rv;
+      WCHAR *free1=NULL, *free2=NULL;
+      char *save1=NULL, *save2=NULL;
+
+      if (lpStartupInfo && lpStartupInfo->cb >= sizeof(STARTUPINFO))
+      {
+        if (lpStartupInfo->lpDesktop)
+          lpStartupInfo->lpDesktop = (char *) (free1 = WDL_UTF8ToWC(save1 = lpStartupInfo->lpDesktop,FALSE,0,NULL));
+        if (lpStartupInfo->lpTitle)
+          lpStartupInfo->lpTitle = (char*) (free2 = WDL_UTF8ToWC(save2 = lpStartupInfo->lpTitle,FALSE,0,NULL));
+      }
+
+      rv=CreateProcessW(appn,cmdl,lpProcessAttributes,lpThreadAttributes,bInheritHandles,dwCreationFlags,
+        lpEnvironment,curd,(STARTUPINFOW*)lpStartupInfo,lpProcessInformation);
+
+      if (lpStartupInfo && lpStartupInfo->cb >= sizeof(STARTUPINFO))
+      {
+        lpStartupInfo->lpDesktop = save1;
+        lpStartupInfo->lpTitle = save2;
+        free(free1);
+        free(free2);
+      }
+
+      MBTOWIDE_FREE(appn);
+      MBTOWIDE_FREE(cmdl);
+      MBTOWIDE_FREE(curd);
+      return rv;
+    }
+    MBTOWIDE_FREE(appn);
+    MBTOWIDE_FREE(cmdl);
+    MBTOWIDE_FREE(curd);
+  }
+
+  return CreateProcessA(lpApplicationName,lpCommandLine,lpProcessAttributes,lpThreadAttributes,bInheritHandles,dwCreationFlags,lpEnvironment,lpCurrentDirectory,lpStartupInfo,lpProcessInformation);
+}
+
 
 #if (defined(WDL_WIN32_UTF8_IMPL_NOTSTATIC) || defined(WDL_WIN32_UTF8_IMPL_STATICHOOKS)) && !defined(WDL_WIN32_UTF8_NO_UI_IMPL)
 
@@ -893,12 +1457,17 @@ static LRESULT WINAPI cb_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     RemoveProp(hwnd,WDL_UTF8_OLDPROCPROP);
     RemoveProp(hwnd,WDL_UTF8_OLDPROCPROP "W");
   }
-  else if (msg == CB_ADDSTRING || msg == CB_INSERTSTRING || msg == LB_ADDSTRING || msg == LB_INSERTSTRING)
+  else if (msg == CB_ADDSTRING ||
+           msg == CB_INSERTSTRING ||
+           msg == CB_FINDSTRINGEXACT ||
+           msg == CB_FINDSTRING ||
+           msg == LB_ADDSTRING ||
+           msg == LB_INSERTSTRING)
   {
     char *str=(char*)lParam;
-    if (lParam && WDL_HasUTF8(str))
+    if (lParam && WDL_DetectUTF8(str))
     {
-      MBTOWIDE(wbuf,str);
+      MBTOWIDE_UI(wbuf,str);
       if (wbuf_ok)
       {
         WNDPROC oldprocW = (WNDPROC)GetProp(hwnd,WDL_UTF8_OLDPROCPROP "W");
@@ -910,7 +1479,7 @@ static LRESULT WINAPI cb_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
       MBTOWIDE_FREE(wbuf);
     }
   }
-  else if ((msg == CB_GETLBTEXT || msg == LB_GETTEXT) && lParam)
+  else if ((msg == CB_GETLBTEXT || msg == LB_GETTEXTUTF8) && lParam)
   {
     WNDPROC oldprocW = (WNDPROC)GetProp(hwnd,WDL_UTF8_OLDPROCPROP "W");
     LRESULT l = CallWindowProcW(oldprocW ? oldprocW : oldproc,hwnd,msg == CB_GETLBTEXT ? CB_GETLBTEXTLEN : LB_GETTEXTLEN,wParam,0);
@@ -920,7 +1489,7 @@ static LRESULT WINAPI cb_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
       WIDETOMB_ALLOC(tmp,l+1);
       if (tmp)
       {
-        LRESULT rv=CallWindowProcW(oldprocW ? oldprocW : oldproc,hwnd,msg,wParam,(LPARAM)tmp);
+        LRESULT rv=CallWindowProcW(oldprocW ? oldprocW : oldproc,hwnd,msg & ~0x8000,wParam,(LPARAM)tmp);
         if (rv>=0)
         {
           *(char *)lParam=0;
@@ -933,31 +1502,31 @@ static LRESULT WINAPI cb_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
       }
     }
   }
-  else if (msg == CB_GETLBTEXTLEN || msg == LB_GETTEXTLEN)
+  else if (msg == CB_GETLBTEXTLEN || msg == LB_GETTEXTLENUTF8)
   {
     WNDPROC oldprocW = (WNDPROC)GetProp(hwnd,WDL_UTF8_OLDPROCPROP "W");
-    return CallWindowProcW(oldprocW ? oldprocW : oldproc,hwnd,msg,wParam,lParam) * 4 + 32; // make sure caller allocates a lot extra
+    return CallWindowProcW(oldprocW ? oldprocW : oldproc,hwnd,msg & ~0x8000,wParam,lParam) * 4 + 32; // make sure caller allocates a lot extra
   }
 
   return CallWindowProc(oldproc,hwnd,msg,wParam,lParam);
 }
 
-void WDL_UTF8_HookComboBox(HWND h)
+void WDL_UTF8_HookListBox(HWND h)
 {
-  if (!h||
+  WDL_ASSERT(wdl_utf8_validate_classname(h,"ListBox") || wdl_utf8_validate_classname(h,"ComboBox"));
+  if (WDL_NOT_NORMALLY(!h) ||
     #ifdef WDL_SUPPORT_WIN9X
       GetVersion()>=0x80000000||
     #endif
     GetProp(h,WDL_UTF8_OLDPROCPROP)) return;
   SetProp(h,WDL_UTF8_OLDPROCPROP "W",(HANDLE)GetWindowLongPtrW(h,GWLP_WNDPROC));
   SetProp(h,WDL_UTF8_OLDPROCPROP,(HANDLE)SetWindowLongPtr(h,GWLP_WNDPROC,(INT_PTR)cb_newProc));
-
-  if (!s_combobox_atom) s_combobox_atom = (ATOM)GetClassWord(h,GCW_ATOM);
 }
 
-void WDL_UTF8_HookListBox(HWND h)
+void WDL_UTF8_HookComboBox(HWND h)
 {
-  WDL_UTF8_HookComboBox(h);
+  WDL_UTF8_HookListBox(h);
+  if (h && !s_combobox_atom) s_combobox_atom = (ATOM)GetClassWord(h,GCW_ATOM);
 }
 
 static LRESULT WINAPI tc_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -974,9 +1543,9 @@ static LRESULT WINAPI tc_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
   {
     LPTCITEM pItem = (LPTCITEM) lParam;
     char *str;
-    if (pItem && (str=pItem->pszText) && (pItem->mask&TCIF_TEXT) && WDL_HasUTF8(str))
+    if (pItem && (str=pItem->pszText) && (pItem->mask&TCIF_TEXT) && WDL_DetectUTF8(str))
     {
-      MBTOWIDE(wbuf,str);
+      MBTOWIDE_UI(wbuf,str);
       if (wbuf_ok)
       {
         LRESULT rv;
@@ -1010,9 +1579,9 @@ static LRESULT WINAPI tv_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
   {
     LPTVITEM pItem = msg == TVM_INSERTITEMA ? &((LPTVINSERTSTRUCT)lParam)->item : (LPTVITEM) lParam;
     char *str;
-    if (pItem && (str=pItem->pszText) && (pItem->mask&TVIF_TEXT) && WDL_HasUTF8(str))
+    if (pItem && (str=pItem->pszText) && (pItem->mask&TVIF_TEXT) && WDL_DetectUTF8(str))
     {
-      MBTOWIDE(wbuf,str);
+      MBTOWIDE_UI(wbuf,str);
       if (wbuf_ok)
       {
         LRESULT rv;
@@ -1058,6 +1627,11 @@ static LRESULT WINAPI tv_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
   return CallWindowProc(oldproc,hwnd,msg,wParam,lParam);
 }
 
+struct lv_tmpbuf_state {
+  WCHAR *buf; // must be allocated with GlobalAlloc/GlobalFree
+  int buf_sz;
+};
+
 static LRESULT WINAPI lv_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
   WNDPROC oldproc = (WNDPROC)GetProp(hwnd,WDL_UTF8_OLDPROCPROP);
@@ -1065,6 +1639,14 @@ static LRESULT WINAPI lv_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
   if (msg==WM_NCDESTROY)
   {
+    struct lv_tmpbuf_state *buf = (struct lv_tmpbuf_state *)GetProp(hwnd,WDL_UTF8_OLDPROCPROP_LVSTATE);
+    if (buf)
+    {
+      if (buf->buf) GlobalFree(buf->buf);
+      GlobalFree(buf);
+    }
+    RemoveProp(hwnd,WDL_UTF8_OLDPROCPROP_LVSTATE);
+
     SetWindowLongPtr(hwnd, GWLP_WNDPROC,(INT_PTR)oldproc);
     RemoveProp(hwnd,WDL_UTF8_OLDPROCPROP);
   }
@@ -1072,9 +1654,9 @@ static LRESULT WINAPI lv_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
   {
     LPLVCOLUMNA pCol = (LPLVCOLUMNA) lParam;
     char *str;
-    if (pCol && (str=pCol->pszText) && (pCol->mask & LVCF_TEXT) && WDL_HasUTF8(str))
+    if (pCol && (str=pCol->pszText) && (pCol->mask & LVCF_TEXT) && WDL_DetectUTF8(str))
     {
-      MBTOWIDE(wbuf,str);
+      MBTOWIDE_UI(wbuf,str);
       if (wbuf_ok)
       {
         LRESULT rv;
@@ -1087,13 +1669,39 @@ static LRESULT WINAPI lv_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     }
   }
+  else if (msg == LVM_GETCOLUMNA)
+  {
+    LPLVCOLUMNA pCol = (LPLVCOLUMNA) lParam;
+    char *str;
+    if (pCol && (str=pCol->pszText) && pCol->cchTextMax>0 &&
+        (pCol->mask & LVCF_TEXT))
+    {
+      WIDETOMB_ALLOC(wbuf, pCol->cchTextMax);
+      if (wbuf)
+      {
+        LRESULT rv;
+        pCol->pszText=(char*)wbuf; // set new buffer
+        rv=CallWindowProc(oldproc,hwnd,LVM_GETCOLUMNW,wParam,lParam);
+        if (!WideCharToMultiByte(CP_UTF8,0,wbuf,-1,str,pCol->cchTextMax,NULL,NULL))
+          str[pCol->cchTextMax-1]=0;
+
+        pCol->pszText = str; // restore old pointer
+        WIDETOMB_FREE(wbuf);
+        return rv;
+      }
+    }
+  }
   else if (msg == LVM_INSERTITEMA || msg == LVM_SETITEMA || msg == LVM_SETITEMTEXTA) 
   {
     LPLVITEMA pItem = (LPLVITEMA) lParam;
     char *str;
-    if (pItem && (str=pItem->pszText) && (msg==LVM_SETITEMTEXTA || (pItem->mask&LVIF_TEXT)) && WDL_HasUTF8(str))
+    if (pItem &&
+        pItem->pszText != LPSTR_TEXTCALLBACK &&
+        (str=pItem->pszText) &&
+        (msg==LVM_SETITEMTEXTA || (pItem->mask&LVIF_TEXT)) &&
+        WDL_DetectUTF8(str))
     {
-      MBTOWIDE(wbuf,str);
+      MBTOWIDE_UI(wbuf,str);
       if (wbuf_ok)
       {
         LRESULT rv;
@@ -1141,17 +1749,29 @@ static LRESULT WINAPI lv_newProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
 void WDL_UTF8_HookListView(HWND h)
 {
-  if (!h||
+  char buf[64];
+  WDL_ASSERT(wdl_utf8_validate_classname(h,"SysListView32"));
+  if (WDL_NOT_NORMALLY(!h) ||
     #ifdef WDL_SUPPORT_WIN9X
       GetVersion()>=0x80000000||
     #endif
     GetProp(h,WDL_UTF8_OLDPROCPROP)) return;
   SetProp(h,WDL_UTF8_OLDPROCPROP,(HANDLE)SetWindowLongPtr(h,GWLP_WNDPROC,(INT_PTR)lv_newProc));
+
+  SetProp(h,WDL_UTF8_OLDPROCPROP_LVSTATE, (HANDLE)GlobalAlloc(GMEM_ZEROINIT,sizeof(struct lv_tmpbuf_state)));
+  if (WDL_NORMALLY(GetClassName(h,buf,sizeof(buf))) &&
+      WDL_NORMALLY(!strcmp(buf,"SysListView32"))
+      // && (GetWindowLong(h,GWL_STYLE) & LVS_OWNERDATA) // probably best to always do this?
+      )
+  {
+    SendMessage(h, LVM_SETUNICODEFORMAT, 1, 0);
+  }
 }
 
 void WDL_UTF8_HookTreeView(HWND h)
 {
-  if (!h||
+  WDL_ASSERT(wdl_utf8_validate_classname(h,"SysTreeView32"));
+  if (WDL_NOT_NORMALLY(!h) ||
     #ifdef WDL_SUPPORT_WIN9X
       GetVersion()>=0x80000000||
     #endif
@@ -1162,7 +1782,8 @@ void WDL_UTF8_HookTreeView(HWND h)
 
 void WDL_UTF8_HookTabCtrl(HWND h)
 {
-  if (!h||
+  WDL_ASSERT(wdl_utf8_validate_classname(h,"SysTabControl32"));
+  if (WDL_NOT_NORMALLY(!h) ||
     #ifdef WDL_SUPPORT_WIN9X
       GetVersion()>=0x80000000||
     #endif
@@ -1174,29 +1795,42 @@ void WDL_UTF8_HookTabCtrl(HWND h)
 void WDL_UTF8_ListViewConvertDispInfoToW(void *_di)
 {
   NMLVDISPINFO *di = (NMLVDISPINFO *)_di;
-  if (di && (di->item.mask & LVIF_TEXT) && di->item.pszText && di->item.cchTextMax>0)
+
+  // if this fires, then caller forgot to call HookListView or LVM_SETUNICODEFORMAT
+  WDL_ASSERT(!di || di->hdr.code != LVN_GETDISPINFOA || GetVersion() >= 0x80000000);
+
+  if (di &&
+      di->hdr.code == LVN_GETDISPINFOW &&
+      (di->item.mask & LVIF_TEXT) && di->item.pszText && di->item.cchTextMax>0)
   {
-    char tmp_buf[1024], *tmp=tmp_buf;
-    char *src = di->item.pszText;
+    static struct lv_tmpbuf_state s_buf;
+    const char *src = (const char *)di->item.pszText;
+    const size_t src_sz = strlen(src);
+    struct lv_tmpbuf_state *sb = (struct lv_tmpbuf_state *)GetProp(di->hdr.hwndFrom,WDL_UTF8_OLDPROCPROP_LVSTATE);
+    if (WDL_NOT_NORMALLY(!sb)) sb = &s_buf; // if the caller forgot to call HookListView...
 
-    if (strlen(src) < 1024) strcpy(tmp,src);
-    else tmp = strdup(src);
-
-    if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,tmp,-1,(LPWSTR)di->item.pszText,di->item.cchTextMax))
+    if (!sb->buf || sb->buf_sz < src_sz)
     {
-      if (GetLastError()==ERROR_INSUFFICIENT_BUFFER)
+      const int newsz = (int) wdl_min(src_sz * 2 + 256, 0x7fffFFFF);
+      if (!sb->buf || sb->buf_sz < newsz)
       {
-        ((WCHAR *)di->item.pszText)[di->item.cchTextMax-1] = 0;
+        if (sb->buf) GlobalFree(sb->buf);
+        sb->buf = (WCHAR *)GlobalAlloc(GMEM_ZEROINIT,(sb->buf_sz = newsz) * sizeof(WCHAR));
       }
-      else
-      {
-        if (!MultiByteToWideChar(CP_ACP,MB_ERR_INVALID_CHARS,tmp,-1,(LPWSTR)di->item.pszText,di->item.cchTextMax))
-          ((WCHAR *)di->item.pszText)[di->item.cchTextMax-1] = 0;
-      }
+    }
+    if (WDL_NOT_NORMALLY(!sb->buf))
+    {
+      di->item.pszText = (char*)L"";
+      return;
+    }
+
+    di->item.pszText = (char*)sb->buf;
+
+    if (!WDL_utf8_to_utf16(src,sb->buf,sb->buf_sz*sizeof(WCHAR),2 /* force in-place */))
+    {
+      if (!MultiByteToWideChar(CP_ACP,MB_ERR_INVALID_CHARS,src,-1,sb->buf,sb->buf_sz))
+        sb->buf[sb->buf_sz-1] = 0;
     }   
-
-    if (tmp!=tmp_buf) free(tmp);
-
   }
 }
 

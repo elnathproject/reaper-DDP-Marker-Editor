@@ -93,7 +93,11 @@
 
 // allow overriding behavior
 #ifndef EEL_STRING_GET_FOR_INDEX
-#define EEL_STRING_GET_FOR_INDEX(x, wr) (EEL_STRING_GET_CONTEXT_POINTER(opaque)->GetStringForIndex(x, wr))
+#define EEL_STRING_GET_FOR_INDEX(x, wr) (EEL_STRING_GET_CONTEXT_POINTER(opaque)->GetStringForIndex(x, wr, false))
+#endif
+
+#ifndef EEL_STRING_GET_FOR_WRITE
+#define EEL_STRING_GET_FOR_WRITE(x, wr) (EEL_STRING_GET_CONTEXT_POINTER(opaque)->GetStringForIndex(x, wr, true))
 #endif
 
 #ifndef EEL_STRING_GETFMTVAR
@@ -117,9 +121,7 @@
 class eel_string_context_state
 {
   public:
-    static int cmpistr(const char **a, const char **b) { return stricmp(*a,*b); }
-
-    eel_string_context_state()  : m_named_strings_names(false), m_varname_cache(cmpistr)
+    eel_string_context_state()  : m_named_strings_names(false), m_varname_cache(false, NULL, false)
     {
       m_vm=0;
       memset(m_user_strings,0,sizeof(m_user_strings));
@@ -191,15 +193,15 @@ class eel_string_context_state
       return r;
     }
 
-    const char *GetStringForIndex(EEL_F val, EEL_STRING_STORAGECLASS **isWriteableAs=NULL)
+    const char *GetStringForIndex(EEL_F val, EEL_STRING_STORAGECLASS **stringContainerOut=NULL, bool is_for_write=false)
     {
       int idx = (int) (val+0.5);
       if (idx>=0 && idx < EEL_STRING_MAX_USER_STRINGS)
       {
-        if (isWriteableAs)
+        if (stringContainerOut)
         {
           if (!m_user_strings[idx]) m_user_strings[idx] = new EEL_STRING_STORAGECLASS;
-          *isWriteableAs = m_user_strings[idx];
+          *stringContainerOut = m_user_strings[idx];
         }
         return m_user_strings[idx]?m_user_strings[idx]->Get():"";
       }
@@ -210,15 +212,15 @@ class eel_string_context_state
       if (s)
       {
         // mutable string
-        if (isWriteableAs) *isWriteableAs=s;
+        if (stringContainerOut) *stringContainerOut=s;
       }
       else
       {
         s = m_literal_strings.Get(idx - EEL_STRING_LITERAL_BASE);
         #ifdef EEL_STRINGS_MUTABLE_LITERALS
-          if (isWriteableAs) *isWriteableAs=s;
+          if (stringContainerOut) *stringContainerOut=s;
         #else
-          if (isWriteableAs) *isWriteableAs=NULL;
+          if (stringContainerOut) *stringContainerOut=is_for_write ? NULL : s;
         #endif
       }
       return s ? s->Get() : NULL;
@@ -230,7 +232,7 @@ class eel_string_context_state
     WDL_StringKeyedArray<int> m_named_strings_names; // #xyz->index
 
     EEL_STRING_STORAGECLASS *m_user_strings[EEL_STRING_MAX_USER_STRINGS]; // indices 0-1023 (etc)
-    WDL_AssocArray<const char *, EEL_F_PTR> m_varname_cache; // cached pointers when using %{xyz}s, %{#xyz}s bypasses
+    WDL_StringKeyedArray<EEL_F_PTR> m_varname_cache; // cached pointers when using %{xyz}s, %{#xyz}s bypasses
 
     NSEEL_VMCTX m_vm;
 #ifdef EEL_STRING_WANT_MUTEX
@@ -242,6 +244,9 @@ class eel_string_context_state
       if (!opaque) return -1.0;
       eel_string_context_state *_this = EEL_STRING_GET_CONTEXT_POINTER(opaque);
       if (!_this) return -1.0;
+#ifdef EEL_STRING_NAMEDSTRINGCALLBACK_HOOK
+      EEL_STRING_NAMEDSTRINGCALLBACK_HOOK
+#endif
 
       EEL_STRING_MUTEXLOCK_SCOPE
       if (!name || !name[0])
@@ -278,17 +283,17 @@ class eel_string_context_state
    }
    int AddString(EEL_STRING_STORAGECLASS *ns)
    {
-     const int l = ns->GetLength();
 #ifdef EEL_STRINGS_MUTABLE_LITERALS
      m_literal_strings.Add(ns);
      return m_literal_strings.GetSize()-1+EEL_STRING_LITERAL_BASE;
 #else
+     const int l = ns->GetLength();
      const int sz=m_literal_strings.GetSize();
      int x;
      for (x=0;x<sz;x++)
      {
        EEL_STRING_STORAGECLASS *s = m_literal_strings.Get(x);
-       if (ns->GetLength() == l && !strcmp(s->Get(),ns->Get())) break;
+       if (s->GetLength() == l && !memcmp(s->Get(),ns->Get(),l+1)) break;
      }
      if (x<sz) delete ns;
      else m_literal_strings.Add(ns);
@@ -314,6 +319,7 @@ static int eel_validate_format_specifier(const char *fmt_in, char *typeOut,
 {
   const char *fmt = fmt_in+1;
   int state=0;
+  int precision = 0;
   if (fmt_in[0] != '%') return 0; // ugh passed a non-specifier
 
   *varOut_used = 0;
@@ -357,6 +363,8 @@ static int eel_validate_format_specifier(const char *fmt_in, char *typeOut,
     {
       *fmtOut++ = c; fmtOut_sz--;
       state|=4;
+      precision = precision * 10 + (c-'0');
+      if (precision > 1000) return 0; // invalid precision
     }
     else if (c == '{')
     {
@@ -485,7 +493,9 @@ int eel_format_strings(void *opaque, const char *fmt, const char *fmt_end, char 
           *op=0;
         }
         else
+        {
           snprintf(op,64,fs,v);
+        }
       }
 
       while (*op) op++;
@@ -618,7 +628,7 @@ static int eel_string_match(void *opaque, const char *fmt, const char *msg, int 
               if (varOut == &vv) // %{#foo}c
               {
                 EEL_STRING_STORAGECLASS *wr=NULL;
-                EEL_STRING_GET_FOR_INDEX(vv, &wr);
+                EEL_STRING_GET_FOR_WRITE(vv, &wr);
                 if (wr) wr->Set(msg,1);
               }
               else
@@ -706,7 +716,7 @@ static int eel_string_match(void *opaque, const char *fmt, const char *msg, int 
               if (fmt_char == 's')
               {
                 EEL_STRING_STORAGECLASS *wr=NULL;
-                EEL_STRING_GET_FOR_INDEX(*varOut, &wr);
+                EEL_STRING_GET_FOR_WRITE(*varOut, &wr);
                 if (wr)
                 {
                   if (msg_endptr >= wr->Get() && msg_endptr <= wr->Get() + wr->GetLength())
@@ -740,7 +750,7 @@ static int eel_string_match(void *opaque, const char *fmt, const char *msg, int 
                 if (varOut == &vv) 
                 {
                   EEL_STRING_STORAGECLASS *wr=NULL;
-                  EEL_STRING_GET_FOR_INDEX(vv, &wr);
+                  EEL_STRING_GET_FOR_WRITE(vv, &wr);
                   if (wr) wr->Set(tmp);
                 }
                 else
@@ -760,7 +770,7 @@ static int eel_string_match(void *opaque, const char *fmt, const char *msg, int 
         }
       break;
       default:
-        if (ignorecase ? (toupper(*fmt) != toupper(*msg)) : (*fmt!= *msg)) return 0;
+        if (ignorecase ? (toupper_safe(*fmt) != toupper_safe(*msg)) : (*fmt!= *msg)) return 0;
         fmt++;
         msg++;
       break;
@@ -778,7 +788,7 @@ static EEL_F NSEEL_CGEN_CALL _eel_sprintf(void *opaque, INT_PTR num_param, EEL_F
   {
     EEL_STRING_MUTEXLOCK_SCOPE
     EEL_STRING_STORAGECLASS *wr=NULL;
-    EEL_STRING_GET_FOR_INDEX(*(parms[0]), &wr);
+    EEL_STRING_GET_FOR_WRITE(*(parms[0]), &wr);
     if (!wr)
     {
 #ifdef EEL_STRING_DEBUGOUT
@@ -823,7 +833,7 @@ static EEL_F NSEEL_CGEN_CALL _eel_strncat(void *opaque, EEL_F *strOut, EEL_F *fm
   {
     EEL_STRING_MUTEXLOCK_SCOPE
     EEL_STRING_STORAGECLASS *wr=NULL, *wr_src=NULL;
-    EEL_STRING_GET_FOR_INDEX(*strOut, &wr);
+    EEL_STRING_GET_FOR_WRITE(*strOut, &wr);
     if (!wr)
     {
 #ifdef EEL_STRING_DEBUGOUT
@@ -872,7 +882,7 @@ static EEL_F NSEEL_CGEN_CALL _eel_strcpysubstr(void *opaque, INT_PTR nparm, EEL_
   {
     EEL_STRING_MUTEXLOCK_SCOPE
     EEL_STRING_STORAGECLASS *wr=NULL, *wr_src=NULL;
-    EEL_STRING_GET_FOR_INDEX(parms[0][0], &wr);
+    EEL_STRING_GET_FOR_WRITE(parms[0][0], &wr);
     if (!wr)
     {
 #ifdef EEL_STRING_DEBUGOUT
@@ -935,7 +945,7 @@ static EEL_F NSEEL_CGEN_CALL _eel_strncpy(void *opaque, EEL_F *strOut, EEL_F *fm
   {
     EEL_STRING_MUTEXLOCK_SCOPE
     EEL_STRING_STORAGECLASS *wr=NULL, *wr_src=NULL;
-    EEL_STRING_GET_FOR_INDEX(*strOut, &wr);
+    EEL_STRING_GET_FOR_WRITE(*strOut, &wr);
     if (!wr)
     {
 #ifdef EEL_STRING_DEBUGOUT
@@ -989,8 +999,8 @@ static EEL_F _eel_strcmp_int(const char *a, int a_len, const char *b, int b_len,
     char bv = b[pos];
     if (ignorecase) 
     {
-      av=toupper(av);
-      bv=toupper(bv);
+      av=toupper_safe(av);
+      bv=toupper_safe(bv);
     }
     if (bv > av) return -1.0;
     if (av > bv) return 1.0;
@@ -1106,11 +1116,11 @@ static int eel_getchar_flag(int type)
   int ret=0;
 #endif
 
-  if (toupper((type>>8)&0xff) == 'U') ret|=EEL_GETCHAR_FLAG_UNSIGNED;
-  else if (type>255 && toupper(type&0xff) == 'U') { ret|=EEL_GETCHAR_FLAG_UNSIGNED; type>>=8; }
+  if (toupper_safe((type>>8)&0xff) == 'U') ret|=EEL_GETCHAR_FLAG_UNSIGNED;
+  else if (type>255 && toupper_safe(type&0xff) == 'U') { ret|=EEL_GETCHAR_FLAG_UNSIGNED; type>>=8; }
   type&=0xff;
 
-  if (isupper(type)) ret^=EEL_GETCHAR_FLAG_ENDIANSWAP;
+  if (isupper_safe(type)) ret^=EEL_GETCHAR_FLAG_ENDIANSWAP;
   else type += 'A'-'a';
 
   switch (type)
@@ -1244,7 +1254,7 @@ static EEL_F NSEEL_CGEN_CALL _eel_strsetchar2(void *opaque, INT_PTR np, EEL_F **
   {
     EEL_STRING_MUTEXLOCK_SCOPE
     EEL_STRING_STORAGECLASS *wr=NULL;
-    EEL_STRING_GET_FOR_INDEX(parms[0][0], &wr);
+    EEL_STRING_GET_FOR_WRITE(parms[0][0], &wr);
     if (!wr)
     {
 #ifdef EEL_STRING_DEBUGOUT
@@ -1260,7 +1270,8 @@ static EEL_F NSEEL_CGEN_CALL _eel_strsetchar2(void *opaque, INT_PTR np, EEL_F **
       if (l>=0 && l <= wl) 
       {
         const int flags=eel_getchar_flag((int) parms[3][0]);
-        if (l==wl) 
+        const int charlen = (flags&0xf);
+        if (l + charlen > wl)
         {
           if (wl > EEL_STRING_MAXUSERSTRING_LENGTH_HINT)
           {
@@ -1270,9 +1281,15 @@ static EEL_F NSEEL_CGEN_CALL _eel_strsetchar2(void *opaque, INT_PTR np, EEL_F **
           }
           else
           {
+            if (l < wl)
+            {
+              // write of multi-byte value that begins before end of string
+              // but grows the string, shorten and re-append
+              wr->SetLen(l);
+            }
             char buf[32];
             eel_setchar_do(flags,buf,parms[2][0]);
-            wr->AppendRaw(buf,flags&0xf);
+            wr->AppendRaw(buf,charlen);
           }
         }
         else
@@ -1289,7 +1306,7 @@ static EEL_F NSEEL_CGEN_CALL _eel_strsetchar(void *opaque, EEL_F *strOut, EEL_F 
   {
     EEL_STRING_MUTEXLOCK_SCOPE
     EEL_STRING_STORAGECLASS *wr=NULL;
-    EEL_STRING_GET_FOR_INDEX(*strOut, &wr);
+    EEL_STRING_GET_FOR_WRITE(*strOut, &wr);
     if (!wr)
     {
 #ifdef EEL_STRING_DEBUGOUT
@@ -1329,7 +1346,7 @@ static EEL_F NSEEL_CGEN_CALL _eel_strinsert(void *opaque, EEL_F *strOut, EEL_F *
   {
     EEL_STRING_MUTEXLOCK_SCOPE
     EEL_STRING_STORAGECLASS *wr=NULL, *wr_src=NULL;
-    EEL_STRING_GET_FOR_INDEX(*strOut, &wr);
+    EEL_STRING_GET_FOR_WRITE(*strOut, &wr);
     if (!wr)
     {
 #ifdef EEL_STRING_DEBUGOUT
@@ -1392,7 +1409,7 @@ static EEL_F NSEEL_CGEN_CALL _eel_strdelsub(void *opaque, EEL_F *strOut, EEL_F *
   {
     EEL_STRING_MUTEXLOCK_SCOPE
     EEL_STRING_STORAGECLASS *wr=NULL;
-    EEL_STRING_GET_FOR_INDEX(*strOut, &wr);
+    EEL_STRING_GET_FOR_WRITE(*strOut, &wr);
     if (!wr)
     {
 #ifdef EEL_STRING_DEBUGOUT
@@ -1421,7 +1438,7 @@ static EEL_F NSEEL_CGEN_CALL _eel_strsetlen(void *opaque, EEL_F *strOut, EEL_F *
   {
     EEL_STRING_MUTEXLOCK_SCOPE
     EEL_STRING_STORAGECLASS *wr=NULL;
-    EEL_STRING_GET_FOR_INDEX(*strOut, &wr);
+    EEL_STRING_GET_FOR_WRITE(*strOut, &wr);
     if (!wr)
     {
 #ifdef EEL_STRING_DEBUGOUT
